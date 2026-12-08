@@ -12,3 +12,6 @@ test/build/
 *.swp
 .vscode/
 .idea/
+
+# Claude Code personal settings
+.claude/settings.local.json

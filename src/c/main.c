@@ -1,0 +1,270 @@
+// Agordilo Banjo Tuner: first prototype screen.
+//
+// Listens on the watch microphone, shows the nearest string of the tuning,
+// its offset in cents and the measured frequency. The pitch detector and
+// tuning tables live in src/c/core (portable C, tested on the host).
+#include <pebble.h>
+
+#include "core/pitch.h"
+#include "core/tuning.h"
+
+#define FRAME_MS 20         // one detector analysis per microphone frame
+#define HOLD_FRAMES 100     // keep showing a reading 2 s after the last valid one
+#define IDLE_FRAMES 4500    // stop listening after 90 s without a reading (battery)
+#define REDRAW_FRAMES 5     // refresh a running reading at most every 100 ms
+#define IN_TUNE_CENTS 3
+
+typedef enum {
+  ST_LISTENING,  // microphone on, no current reading
+  ST_READING,    // microphone on, showing a reading
+  ST_PAUSED,     // microphone off after the idle timeout or an interruption
+  ST_MIC_OFF,    // permission denied
+  ST_MIC_ERROR,  // busy, unavailable, ...
+} State;
+
+static Window *s_window;
+static Layer *s_canvas;
+
+static PitchDetector s_det;
+static State s_state;
+static MicCaptureStartResult s_error;
+static bool s_resume_on_focus;
+static int s_tuning;
+static float s_a4 = TUNING_DEFAULT_A4_HZ;
+
+static int s_since_valid;  // analyses since the last valid reading
+static int s_idle;         // analyses since the last valid reading, for the timeout
+static int s_since_draw;
+
+// The reading on screen.
+static int s_string;  // index into the tuning, 5th string first
+static int s_cents;   // rounded, positive = sharp
+static int s_hz10;    // tenths of a hertz
+
+#define COLOR_DIM PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite)
+#define COLOR_OFF PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite)
+#define COLOR_ON PBL_IF_COLOR_ELSE(GColorGreen, GColorWhite)
+
+static void set_state(State st) {
+  s_state = st;
+  layer_mark_dirty(s_canvas);
+}
+
+// --- microphone -------------------------------------------------------------
+
+static void stop_listening(State next) {
+  mic_capture_stop();
+  set_state(next);
+}
+
+static void on_reading(float hz) {
+  const Tuning *t = &g_tunings[s_tuning];
+  float cents = 0.0f;
+  const int idx = tuning_nearest_string(t, hz, s_a4, &cents);
+  if (idx < 0) return;
+  const int c = (int)(cents + (cents >= 0.0f ? 0.5f : -0.5f));
+  const int hz10 = (int)(hz * 10.0f + 0.5f);
+  s_since_valid = 0;
+  s_idle = 0;
+  const bool changed = s_state != ST_READING || idx != s_string;
+  s_string = idx;
+  s_cents = c;
+  s_hz10 = hz10;
+  if (changed || s_since_draw >= REDRAW_FRAMES) {
+    s_since_draw = 0;
+    set_state(ST_READING);
+  }
+}
+
+static void mic_data(const int16_t *samples, size_t sample_count, void *context) {
+  PitchResult r;
+  const int analyses = pitch_process(&s_det, samples, sample_count, &r);
+  if (analyses == 0) return;
+  s_since_draw += analyses;
+  if (r.valid) {
+    on_reading(r.hz);
+    return;
+  }
+  s_since_valid += analyses;
+  s_idle += analyses;
+  if (s_state == ST_READING && s_since_valid >= HOLD_FRAMES) {
+    set_state(ST_LISTENING);
+  }
+  if (s_idle >= IDLE_FRAMES) {
+    stop_listening(ST_PAUSED);
+  }
+}
+
+static void mic_stopped(MicCaptureStopReason reason, void *context) {
+  if (reason == MicCaptureStopReasonPermissionRevoked) {
+    s_error = MicCaptureStartErrPermissionDenied;
+    set_state(ST_MIC_OFF);
+  } else {
+    s_resume_on_focus = true;  // e.g. a notification took the screen
+    set_state(ST_PAUSED);
+  }
+}
+
+static void start_listening(void) {
+  PitchConfig cfg;
+  pitch_default_config(&cfg);
+  pitch_init(&s_det, &cfg);
+  s_since_valid = s_idle = s_since_draw = 0;
+  s_resume_on_focus = false;
+  const MicCaptureHandlers handlers = { .data = mic_data, .stopped = mic_stopped };
+  s_error = mic_capture_start(handlers, NULL);
+  if (s_error == MicCaptureStartOk) {
+    set_state(ST_LISTENING);
+  } else {
+    set_state(s_error == MicCaptureStartErrPermissionDenied ? ST_MIC_OFF : ST_MIC_ERROR);
+  }
+}
+
+static void did_focus(bool in_focus) {
+  if (in_focus && s_resume_on_focus && s_state == ST_PAUSED) {
+    start_listening();
+  }
+}
+
+// --- drawing ----------------------------------------------------------------
+
+// Draws one centred line (or a wrapped block) of `h` pixels at *y, then moves *y down.
+static void text_line(GContext *ctx, const char *text, const char *font_key, GColor color,
+                      GRect b, int inset, int *y, int h) {
+  graphics_context_set_text_color(ctx, color);
+  const GRect r = GRect(b.origin.x + inset, *y, b.size.w - 2 * inset, h);
+  graphics_draw_text(ctx, text, fonts_get_system_font(font_key), r,
+                     GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+  *y += h;
+}
+
+static void string_label(const Tuning *t, int idx, char *buf, size_t len) {
+  static const char *const ordinals[] = { "1st", "2nd", "3rd", "4th", "5th" };
+  const int number = idx == 0 ? t->num_strings : t->num_strings - idx;
+  snprintf(buf, len, "%s string", ordinals[number - 1]);
+}
+
+static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
+  char note[8], label[16], cents[24], hz[24];
+  tuning_note_name(t->midi[s_string], note);
+  // Banjo players write the short 5th string in lower case: gDGBD.
+  if (t->spelling[s_string] >= 'a' && note[0] >= 'A' && note[0] <= 'G') note[0] += 'a' - 'A';
+  string_label(t, s_string, label, sizeof(label));
+  const int mag = s_cents < 0 ? -s_cents : s_cents;
+  const bool in_tune = mag <= IN_TUNE_CENTS;
+  if (in_tune) {
+    snprintf(cents, sizeof(cents), "in tune");
+  } else {
+    snprintf(cents, sizeof(cents), "%d cents %s", mag, s_cents < 0 ? "flat" : "sharp");
+  }
+  snprintf(hz, sizeof(hz), "%d.%d Hz", s_hz10 / 10, s_hz10 % 10);
+
+  const int total = 22 + 50 + 24 + 34 + 28;
+  int y = b.origin.y + (b.size.h - total) / 2;
+  text_line(ctx, t->name, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
+  y -= 6;  // Bitham sits low in its line box
+  text_line(ctx, note, FONT_KEY_BITHAM_42_BOLD, GColorWhite, b, 0, &y, 56);
+  text_line(ctx, label, FONT_KEY_GOTHIC_18, GColorWhite, b, 0, &y, 24);
+  text_line(ctx, cents, FONT_KEY_GOTHIC_28_BOLD, in_tune ? COLOR_ON : COLOR_OFF, b, 0, &y, 34);
+  text_line(ctx, hz, FONT_KEY_GOTHIC_24, COLOR_DIM, b, 0, &y, 28);
+}
+
+static void draw_message(GContext *ctx, GRect b, const Tuning *t, const char *headline,
+                         const char *detail, const char *footer) {
+  const int inset = PBL_IF_ROUND_ELSE(34, 8);
+  const int detail_h = detail ? 50 : 0;
+  const int total = 22 + 36 + detail_h + (footer ? 24 : 0);
+  int y = b.origin.y + (b.size.h - total) / 2;
+  text_line(ctx, t->name, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
+  text_line(ctx, headline, FONT_KEY_GOTHIC_28_BOLD, GColorWhite, b, inset / 2, &y, 36);
+  if (detail) text_line(ctx, detail, FONT_KEY_GOTHIC_18, GColorWhite, b, inset, &y, detail_h);
+  if (footer) text_line(ctx, footer, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 24);
+}
+
+static void canvas_update(Layer *layer, GContext *ctx) {
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, layer_get_bounds(layer), 0, GCornerNone);
+  // The microphone indicator obstructs part of the screen while listening.
+  const GRect b = layer_get_unobstructed_bounds(layer);
+  const Tuning *t = &g_tunings[s_tuning];
+  char spelled[2 * TUNING_MAX_STRINGS];
+  int n = 0;
+  for (int i = 0; i < t->num_strings; i++) {
+    if (i) spelled[n++] = ' ';
+    spelled[n++] = t->spelling[i];
+  }
+  spelled[n] = '\0';
+
+  switch (s_state) {
+    case ST_READING:
+      draw_reading(ctx, b, t);
+      break;
+    case ST_LISTENING:
+      draw_message(ctx, b, t, "Pluck a string", spelled, "listening");
+      break;
+    case ST_PAUSED:
+      draw_message(ctx, b, t, "Paused", "Press Select to listen again", NULL);
+      break;
+    case ST_MIC_OFF:
+      draw_message(ctx, b, t, "Microphone off",
+                   "Allow it for Agordilo in the phone app, then press Select", NULL);
+      break;
+    case ST_MIC_ERROR:
+      draw_message(ctx, b, t,
+                   s_error == MicCaptureStartErrBusy ? "Microphone busy" : "No microphone",
+                   "Press Select to try again", NULL);
+      break;
+  }
+}
+
+// --- app --------------------------------------------------------------------
+
+static void select_click(ClickRecognizerRef recognizer, void *context) {
+  if (s_state == ST_PAUSED || s_state == ST_MIC_OFF || s_state == ST_MIC_ERROR) {
+    start_listening();
+  }
+}
+
+static void click_config(void *context) {
+  window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
+}
+
+static void unobstructed_change(AnimationProgress progress, void *context) {
+  layer_mark_dirty(s_canvas);
+}
+
+static void window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_canvas = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_canvas, canvas_update);
+  layer_add_child(root, s_canvas);
+  unobstructed_area_service_subscribe((UnobstructedAreaHandlers){ .change = unobstructed_change },
+                                      NULL);
+}
+
+static void window_unload(Window *window) {
+  unobstructed_area_service_unsubscribe();
+  layer_destroy(s_canvas);
+}
+
+static void init(void) {
+  s_window = window_create();
+  window_set_background_color(s_window, GColorBlack);
+  window_set_click_config_provider(s_window, click_config);
+  window_set_window_handlers(s_window, (WindowHandlers){ .load = window_load, .unload = window_unload });
+  window_stack_push(s_window, true);
+  app_focus_service_subscribe_handlers((AppFocusHandlers){ .did_focus = did_focus });
+  start_listening();
+}
+
+static void deinit(void) {
+  mic_capture_stop();
+  app_focus_service_unsubscribe();
+  window_destroy(s_window);
+}
+
+int main(void) {
+  init();
+  app_event_loop();
+  deinit();
+}

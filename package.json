@@ -1,0 +1,24 @@
+{
+  "name": "agordilo",
+  "author": "David M. Weigl",
+  "version": "0.1.0",
+  "description": "Agordilo Banjo Tuner: a microphone tuner for 5-string banjo on Pebble",
+  "license": "MIT",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Agordilo Banjo Tuner",
+    "uuid": "2831c0e0-b3d8-4ab7-9ce8-9527409e11fa",
+    "sdkVersion": "3",
+    "targetPlatforms": ["emery", "flint", "gabbro"],
+    "usesPermissions": ["WatchMicrophone"],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [],
+    "resources": {
+      "media": []
+    }
+  }
+}
