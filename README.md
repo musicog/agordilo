@@ -1,0 +1,59 @@
+# Agordilo Banjo Tuner
+
+A microphone tuner for 5-string banjo on Pebble watches, made first for the
+round Pebble Round 2. *Agordilo* is Esperanto for "tuner".
+
+**Status:** first prototype. It listens, finds the nearest string of open G
+tuning (gDGBD), and shows its offset in cents and the measured frequency.
+Other tunings, haptic feedback, a by-ear mode and an adjustable A4 reference
+are planned.
+
+## Development
+
+**Licence.** Agordilo is released under the MIT licence; see [LICENSE](LICENSE).
+
+**Acknowledgement.** This application is developed using Anthropic's
+[Claude Code](https://claude.com/claude-code), an agentic coding harness for
+large language models.
+
+**Dependencies.**
+
+| What | Used for | Licence |
+|---|---|---|
+| [pebble-tool](https://github.com/coredevices/pebble-tool) 5.3 | build, install, emulator | MIT |
+| Pebble SDK 4.44 (from [PebbleOS](https://github.com/coredevices/PebbleOS)) | headers, and `libpebble.a`, which is linked into the app | Apache-2.0 |
+| GNU Arm toolchain (GCC 14.2), shipped with the SDK | compiler | GPL-3.0; the soft-float routines it links into the app are covered by the GCC Runtime Library Exception |
+| A C99 compiler and `make` | host tests | n/a |
+
+**Third-party code.** None. The pitch detector implements YIN from the paper
+(A. de Cheveigné and H. Kawahara, "YIN, a fundamental frequency estimator for
+speech and music", *JASA* 111(4), 2002); the code is original.
+
+## Layout
+
+- `src/c/core/`: portable C99, no Pebble headers: the pitch detector
+  (`pitch.c`) and the tuning tables and cents arithmetic (`tuning.c`).
+- `src/c/main.c`: the watch app.
+- `test/`: host tests for the core, on synthetic plucked strings.
+
+## Building
+
+Install the Pebble SDK with `pebble-tool`, then:
+
+```bash
+pebble build                        # builds for gabbro, emery and flint
+pebble install --emulator gabbro    # runs in the Round 2 emulator
+pebble emu-mic --tone 196           # feeds the emulator's microphone a G3
+make -C test                        # host tests for src/c/core
+```
+
+To install on a watch, enable the developer connection in the Pebble phone
+app and run `pebble install --phone <phone IP>`.
+
+## Platforms
+
+| Platform | Watch | Status |
+|---|---|---|
+| `gabbro` | Pebble Round 2 | primary; checked in the emulator |
+| `emery` | Pebble Time 2 | builds; not yet checked |
+| `flint` | Pebble 2 Duo | builds; not yet checked |
