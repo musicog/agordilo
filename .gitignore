@@ -1,0 +1,14 @@
+# Pebble build output
+build/
+.lock-waf*
+.waf*
+node_modules/
+
+# Host test build
+test/build/
+
+# Editors and OS
+.DS_Store
+*.swp
+.vscode/
+.idea/

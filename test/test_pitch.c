@@ -1,0 +1,293 @@
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "check.h"
+#include "pitch.h"
+#include "synth.h"
+#include "tuning.h"
+
+#define SECONDS 1.2
+#define N_SAMPLES ((size_t)(SECONDS * SYNTH_RATE))
+
+extern int g_verbose;
+
+typedef struct {
+  int valid;              // valid readings anywhere
+  int window_hops;        // analyses inside the coverage window
+  int window_valid;       // ... of which valid
+  double worst_cents;     // largest |error| of a valid (smoothed) reading
+  int octave_errors;      // valid readings more than 600 cents out
+  int onsets;
+  double first_valid_s;   // after the pluck
+} Run;
+
+static double cents_err(double hz, double ref) { return 1200.0 * log2(hz / ref); }
+
+// Feeds sig in chunks, as the watch would, and scores every result against
+// true_hz. Coverage counts analyses between pluck_s + from_s and pluck_s + to_s.
+static Run run(const int16_t *sig, size_t n, size_t chunk, double true_hz,
+               double pluck_s, double from_s, double to_s) {
+  PitchConfig cfg;
+  pitch_default_config(&cfg);
+  PitchDetector *d = malloc(sizeof(*d));
+  pitch_init(d, &cfg);
+  Run r;
+  memset(&r, 0, sizeof(r));
+  r.first_valid_s = -1.0;
+  for (size_t i = 0; i < n; i += chunk) {
+    const size_t len = i + chunk <= n ? chunk : n - i;
+    PitchResult res;
+    if (pitch_process(d, sig + i, len, &res) == 0) continue;
+    const double t = (double)(i + len) / SYNTH_RATE - pluck_s;
+    if (res.onset) r.onsets++;
+    const bool in_window = t >= from_s && t <= to_s;
+    r.window_hops += in_window;
+    if (!res.valid || t <= 0.0) continue;  // score only readings of audio after the pluck
+    r.valid++;
+    r.window_valid += in_window;
+    if (r.first_valid_s < 0) r.first_valid_s = t;
+    if (true_hz > 0) {
+      const double e = fabs(cents_err(res.hz, true_hz));
+      if (e > r.worst_cents) r.worst_cents = e;
+      if (e > 600.0) r.octave_errors++;
+    }
+  }
+  free(d);
+  return r;
+}
+
+static double coverage(const Run *r) {
+  return r->window_hops ? (double)r->window_valid / r->window_hops : 0.0;
+}
+
+static void test_decimator_response(void) {
+  // Gain of the 16 -> 8 kHz decimator, read from the detector's buffer.
+  const double freqs[] = { 200, 1000, 3000, 5500, 7000 };
+  const double min_db[] = { -0.1, -0.1, -0.3, -200, -200 };
+  const double max_db[] = { 0.1, 0.1, 0.1, -60, -60 };
+  for (int f = 0; f < 5; f++) {
+    int16_t sig[4800];
+    for (int i = 0; i < 4800; i++) sig[i] = (int16_t)lrint(16000.0 * sin(2 * M_PI * freqs[f] * i / 16000.0));
+    PitchConfig cfg;
+    pitch_default_config(&cfg);
+    PitchDetector d;
+    pitch_init(&d, &cfg);
+    pitch_process(&d, sig, 4800, NULL);
+    double ms = 0.0;
+    for (int i = 2 * PITCH_SPAN - 400; i < 2 * PITCH_SPAN; i++) ms += d.f16[i] * d.f16[i];
+    const double gain_db = 20.0 * log10(sqrt(ms / 400.0) * sqrt(2.0) / (16000.0 / 32768.0) + 1e-12);
+    CHECK(gain_db >= min_db[f] && gain_db <= max_db[f], "%.0f Hz gain %.2f dB", freqs[f], gain_db);
+  }
+}
+
+static void test_sines(void) {
+  // Pure sines across the range: sub-cent accuracy, steady readings.
+  double worst = 0.0, worst_cov = 1.0;
+  for (double hz = 81.0; hz <= 695.0; hz *= 1.0293) {  // half-semitone steps, inside the range
+    int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+    for (size_t i = (size_t)(0.1 * SYNTH_RATE); i < N_SAMPLES; i++) {
+      sig[i] = (int16_t)lrint(8000.0 * sin(2 * M_PI * hz * i / SYNTH_RATE));
+    }
+    Run r = run(sig, N_SAMPLES, 320, hz, 0.1, 0.15, 1.0);
+    worst = fmax(worst, r.worst_cents);
+    worst_cov = fmin(worst_cov, coverage(&r));
+    CHECK(r.worst_cents < 1.0, "sine %.1f Hz: %.2f cents", hz, r.worst_cents);
+    CHECK(coverage(&r) > 0.95, "sine %.1f Hz: coverage %.2f", hz, coverage(&r));
+    free(sig);
+  }
+  if (g_verbose) printf("  sines 81-695 Hz: worst %.2f cents, min coverage %.2f\n", worst, worst_cov);
+}
+
+// Every distinct string pitch in the built-in tunings, detuned, with two
+// spectra and three noise levels.
+static void test_banjo_grid(void) {
+  int notes[16], num_notes = 0;
+  for (int t = 0; t < g_num_tunings; t++) {
+    for (int s = 0; s < g_tunings[t].num_strings; s++) {
+      const int m = g_tunings[t].midi[s];
+      bool seen = false;
+      for (int i = 0; i < num_notes; i++) seen = seen || notes[i] == m;
+      if (!seen) notes[num_notes++] = m;
+    }
+  }
+  const double detunes[] = { -50, -20, -5, 0, 5, 20, 50 };
+  const double snrs[] = { 0, 20, 10 };            // 0 = no noise
+  // At 10 dB the noise-floor gate (min_snr, 12 dB) keeps the detector mostly
+  // silent by design: no coverage is required there, only that what it does
+  // say is right.
+  const double tolerance[] = { 2.0, 4.0, 5.0 };   // cents
+  const double min_cov[] = { 0.9, 0.85, 0.0 };
+  for (int prof = 0; prof < 2; prof++) {
+    for (int ni = 0; ni < 3; ni++) {
+      double worst = 0.0, worst_cov = 1.0, worst_first = 0.0;
+      int octave = 0;
+      for (int k = 0; k < num_notes; k++) {
+        for (int di = 0; di < 7; di++) {
+          const double hz = 440.0 * pow(2.0, (notes[k] - 69 + detunes[di] / 100.0) / 12.0);
+          Pluck p;
+          synth_default(&p, hz);
+          if (prof == 1) synth_weak_fundamental(&p);
+          p.snr_db = snrs[ni];
+          p.seed = (uint32_t)(1000 * k + 10 * di + ni + 1);
+          int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+          synth_pluck_add(&p, sig, N_SAMPLES);
+          Run r = run(sig, N_SAMPLES, 320, hz, p.start_s, 0.1, 0.6);
+          free(sig);
+          worst = fmax(worst, r.worst_cents);
+          worst_cov = fmin(worst_cov, coverage(&r));
+          worst_first = fmax(worst_first, r.first_valid_s);
+          octave += r.octave_errors;
+          CHECK(r.worst_cents < tolerance[ni], "%s midi %d %+g c snr %g: %.2f cents",
+                prof ? "weak" : "bright", notes[k], detunes[di], snrs[ni], r.worst_cents);
+          CHECK(coverage(&r) >= min_cov[ni], "%s midi %d %+g c snr %g: coverage %.2f",
+                prof ? "weak" : "bright", notes[k], detunes[di], snrs[ni], coverage(&r));
+          CHECK(r.onsets >= 1, "%s midi %d: no onset", prof ? "weak" : "bright", notes[k]);
+        }
+      }
+      CHECK(octave == 0, "octave errors: %d", octave);
+      if (g_verbose) {
+        printf("  %-6s snr %-4s: worst %.2f cents, min coverage %.2f, first reading by %.0f ms, octave errors %d\n",
+               prof ? "weak" : "bright", ni ? (ni == 1 ? "20" : "10") : "inf", worst, worst_cov,
+               1000 * worst_first, octave);
+      }
+    }
+  }
+}
+
+static void test_karplus(void) {
+  // Physically plausible plucks with an exactly known pitch.
+  double worst = 0.0;
+  for (int delay = 23; delay <= 199; delay += 3) {  // 696 Hz down to 80 Hz
+    const double hz = synth_karplus_hz(delay);
+    int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+    synth_karplus_add(delay, 8000.0, 0.1, (uint32_t)delay, sig, N_SAMPLES);
+    // High Karplus-Strong plucks die away fast: cover only their first 300 ms.
+    Run r = run(sig, N_SAMPLES, 320, hz, 0.1, 0.1, 0.3);
+    free(sig);
+    worst = fmax(worst, r.worst_cents);
+    CHECK(r.worst_cents < 2.0, "karplus %.1f Hz: %.2f cents", hz, r.worst_cents);
+    CHECK(coverage(&r) > 0.8, "karplus %.1f Hz: coverage %.2f", hz, coverage(&r));
+  }
+  if (g_verbose) printf("  karplus-strong 80-696 Hz: worst %.2f cents\n", worst);
+}
+
+static void test_rejects_silence_and_noise(void) {
+  int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+  Run r = run(sig, N_SAMPLES, 320, 0, 0, 0, SECONDS);
+  CHECK(r.valid == 0 && r.onsets == 0, "silence: %d readings, %d onsets", r.valid, r.onsets);
+  const double rms[] = { 30, 300, 3000 };
+  for (int i = 0; i < 3; i++) {
+    memset(sig, 0, N_SAMPLES * sizeof(int16_t));
+    synth_noise_add(rms[i], 77u + (uint32_t)i, sig, N_SAMPLES);
+    r = run(sig, N_SAMPLES, 320, 0, 0, 0, SECONDS);
+    CHECK(r.valid == 0, "white noise rms %.0f: %d readings", rms[i], r.valid);
+  }
+  free(sig);
+}
+
+static void test_sympathetic(void) {
+  // The plucked string must win over another string ringing 20 dB down.
+  const int pairs[][2] = { { 50, 55 }, { 55, 50 }, { 59, 62 }, { 62, 67 }, { 67, 55 }, { 48, 60 } };
+  for (int i = 0; i < 6; i++) {
+    const double hz = 440.0 * pow(2.0, (pairs[i][0] - 69) / 12.0);
+    const double other = 440.0 * pow(2.0, (pairs[i][1] - 69) / 12.0);
+    int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+    Pluck ring;
+    synth_default(&ring, other);
+    ring.start_s = 0.0;
+    ring.decay_s = 5.0;
+    ring.attack_s = 0.0;
+    ring.peak = 800.0;
+    synth_pluck_add(&ring, sig, N_SAMPLES);
+    Pluck p;
+    synth_default(&p, hz);
+    p.start_s = 0.3;
+    p.seed = 99u + (uint32_t)i;
+    synth_pluck_add(&p, sig, N_SAMPLES);
+    // Start 0.2 s before the pluck; readings before it (the quiet string,
+    // legitimately) are not scored.
+    Run r = run(sig + (size_t)(0.3 * SYNTH_RATE) - 3200, N_SAMPLES - (size_t)(0.3 * SYNTH_RATE) + 3200,
+                320, hz, 0.2, 0.1, 0.6);
+    free(sig);
+    CHECK(r.worst_cents < 3.0, "midi %d over %d: %.2f cents", pairs[i][0], pairs[i][1], r.worst_cents);
+    // Readings stop once the plucked string is within min_snr of the ringing one.
+    CHECK(coverage(&r) > 0.8, "midi %d over %d: coverage %.2f", pairs[i][0], pairs[i][1], coverage(&r));
+  }
+}
+
+static void test_repluck_and_level(void) {
+  // Two plucks of the same string 0.6 s apart: two onsets.
+  int16_t *sig = calloc(2 * N_SAMPLES, sizeof(int16_t));
+  Pluck p;
+  synth_default(&p, 146.83);
+  synth_pluck_add(&p, sig, 2 * N_SAMPLES);
+  p.start_s = 0.7;
+  p.seed = 4242;
+  synth_pluck_add(&p, sig, 2 * N_SAMPLES);
+  Run r = run(sig, 2 * N_SAMPLES, 320, 146.83, 0.1, 0.1, 0.5);
+  CHECK(r.onsets == 2, "re-pluck: %d onsets", r.onsets);
+  CHECK(r.worst_cents < 2.0, "re-pluck: %.2f cents", r.worst_cents);
+
+  // A quiet pluck (peak about -40 dBFS) is still read.
+  memset(sig, 0, 2 * N_SAMPLES * sizeof(int16_t));
+  synth_default(&p, 196.0);
+  p.peak = 330.0;
+  synth_pluck_add(&p, sig, N_SAMPLES);
+  r = run(sig, N_SAMPLES, 320, 196.0, 0.1, 0.1, 0.5);
+  CHECK(r.worst_cents < 2.0 && coverage(&r) > 0.8, "quiet pluck: %.2f cents, coverage %.2f",
+        r.worst_cents, coverage(&r));
+  free(sig);
+}
+
+static void test_chunking(void) {
+  // Results don't depend on how the samples are chunked.
+  int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+  Pluck p;
+  synth_default(&p, 261.63);
+  synth_pluck_add(&p, sig, N_SAMPLES);
+  PitchConfig cfg;
+  pitch_default_config(&cfg);
+  PitchDetector *a = malloc(sizeof(*a)), *b = malloc(sizeof(*b));
+  pitch_init(a, &cfg);
+  pitch_init(b, &cfg);
+  int mismatches = 0;
+  for (size_t i = 0; i + 320 <= N_SAMPLES; i += 320) {
+    PitchResult ra, rb;
+    memset(&rb, 0, sizeof(rb));
+    pitch_process(a, sig + i, 320, &ra);
+    for (size_t j = 0; j < 320; j += 64) pitch_process(b, sig + i + j, 64, &rb);
+    if (ra.valid != rb.valid || ra.hz != rb.hz || ra.onset != rb.onset) mismatches++;
+  }
+  CHECK(mismatches == 0, "%d mismatched results between 320- and 64-sample chunks", mismatches);
+  free(a);
+  free(b);
+  free(sig);
+}
+
+static void test_inharmonicity(void) {
+  // A stiff string's upper partials run sharp, so a period detector reads a
+  // little sharp of the fundamental until they decay. Bound that bias for a
+  // string far stiffer than a banjo's (B = 1e-4) on the 5th string.
+  Pluck p;
+  synth_default(&p, 392.0);
+  p.inharm_b = 1e-4;
+  int16_t *sig = calloc(N_SAMPLES, sizeof(int16_t));
+  synth_pluck_add(&p, sig, N_SAMPLES);
+  Run r = run(sig, N_SAMPLES, 320, 392.0, p.start_s, 0.1, 0.6);
+  free(sig);
+  CHECK(r.worst_cents < 5.0, "B=1e-4: %.2f cents", r.worst_cents);
+  if (g_verbose) printf("  inharmonic g4 (B=1e-4): worst %.2f cents\n", r.worst_cents);
+}
+
+void test_pitch(void) {
+  test_decimator_response();
+  test_sines();
+  test_banjo_grid();
+  test_karplus();
+  test_inharmonicity();
+  test_rejects_silence_and_noise();
+  test_sympathetic();
+  test_repluck_and_level();
+  test_chunking();
+}
