@@ -75,7 +75,7 @@ static int16_t lowpass(const PitchDetector *d) {
 }
 
 // Median of n <= PITCH_SMOOTH values (insertion sort on a copy).
-static float median(const float *v, int n) {
+float pitch_median(const float *v, int n) {
   float t[PITCH_SMOOTH];
   for (int i = 0; i < n; i++) {
     int j = i;
@@ -231,7 +231,7 @@ static void analyse(PitchDetector *d) {
       d->num_recent--;
     }
     d->recent[d->num_recent++] = r.raw_hz;
-    r.hz = median(d->recent, d->num_recent);
+    r.hz = pitch_median(d->recent, d->num_recent);
     r.valid = true;
   }
   d->last = r;

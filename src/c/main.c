@@ -6,6 +6,7 @@
 #include <pebble.h>
 
 #include "core/pitch.h"
+#include "core/steady.h"
 #include "core/tuning.h"
 
 #define FRAME_MS 20         // one detector analysis per microphone frame
@@ -27,14 +28,15 @@ static Window *s_window;
 static Layer *s_canvas;
 
 static PitchDetector s_det;
+static SteadyPitch s_steady;
 static State s_state;
 static MicCaptureStartResult s_error;
 static bool s_resume_on_focus;
 static int s_tuning;
 static float s_a4 = TUNING_DEFAULT_A4_HZ;
 
-static int s_since_valid;  // analyses since the last valid reading
-static int s_idle;         // analyses since the last valid reading, for the timeout
+static int s_since_valid;  // analyses since the last reading
+static int s_idle;         // the same, for the timeout
 static int s_since_draw;
 
 // The reading on screen.
@@ -116,14 +118,58 @@ static void probe_add(int64_t t0, int64_t t1, size_t samples) {
   probe_reset(t1);
 }
 
-static void handle_frame(const int16_t *samples, size_t sample_count) {
+// The detector's estimates, ten analyses (200 ms) to a line:
+//   est <number of the first analysis> <10 x 6 characters>
+// A gap in the numbers means lost lines; they restart at 0 with the microphone.
+// Each analysis is two 18-bit groups of three base64 digits, high digit first:
+//   raw_hz in 1/64 Hz (16 bits), valid, onset
+//   level in -1/4 dB of full scale (9 bits), confidence in 1/511 (9 bits)
+#define PROBE_ESTIMATES 0  // 1 to log them: about five lines a second over Bluetooth
+#define EST_PER_LINE 10
+
+static char s_est_line[EST_PER_LINE * 6 + 1];
+static int s_est_seq;    // analyses since the microphone started
+static int s_est_first;  // number of the first analysis on this line
+static int s_est_count;  // analyses on this line
+
+static void est_reset(void) {
+  s_est_seq = s_est_first = s_est_count = 0;
+}
+
+static void est_put18(char *p, uint32_t v) {
+  static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  p[0] = digits[(v >> 12) & 63];
+  p[1] = digits[(v >> 6) & 63];
+  p[2] = digits[v & 63];
+}
+
+static void est_add(const PitchResult *r, int analyses) {
+  if (s_est_count == 0) s_est_first = s_est_seq;
+  s_est_seq += analyses;
+  const uint32_t hz64 = (uint32_t)(r->raw_hz * 64.0f + 0.5f);
+  const float db = r->level > 0.0f ? 6.0206f * tuning_log2(r->level) : -127.75f;
+  const uint32_t level = db <= -127.75f ? 511 : db >= 0.0f ? 0 : (uint32_t)(-4.0f * db + 0.5f);
+  const uint32_t conf = (uint32_t)(r->confidence * 511.0f + 0.5f);
+  char *p = s_est_line + 6 * s_est_count;
+  est_put18(p, hz64 << 2 | (uint32_t)r->valid << 1 | (uint32_t)r->onset);
+  est_put18(p + 3, level << 9 | conf);
+  if (++s_est_count == EST_PER_LINE) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "est %d %s", s_est_first, s_est_line);
+    s_est_count = 0;
+  }
+}
+
+// Returns the number of analyses run; *out then holds the latest result.
+static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult *out) {
   PitchResult r;
   const int analyses = pitch_process(&s_det, samples, sample_count, &r);
-  if (analyses == 0) return;
+  if (analyses == 0) return 0;
+  *out = r;
   s_since_draw += analyses;
-  if (r.valid) {
-    on_reading(r.hz);
-    return;
+  float hz;
+  if (steady_add(&s_steady, &r, &hz)) {
+    on_reading(hz);
+    return analyses;
   }
   s_since_valid += analyses;
   s_idle += analyses;
@@ -138,12 +184,15 @@ static void handle_frame(const int16_t *samples, size_t sample_count) {
   if (s_idle >= IDLE_FRAMES) {
     stop_listening(ST_PAUSED);
   }
+  return analyses;
 }
 
 static void mic_data(const int16_t *samples, size_t sample_count, void *context) {
   const int64_t t0 = now_ms();
-  handle_frame(samples, sample_count);
-  probe_add(t0, now_ms(), sample_count);
+  PitchResult r;
+  const int analyses = handle_frame(samples, sample_count, &r);
+  probe_add(t0, now_ms(), sample_count);  // the estimate log is not the detector's cost
+  if (PROBE_ESTIMATES && analyses > 0) est_add(&r, analyses);
 }
 
 static void mic_stopped(MicCaptureStopReason reason, void *context) {
@@ -160,9 +209,11 @@ static void start_listening(void) {
   PitchConfig cfg;
   pitch_default_config(&cfg);
   pitch_init(&s_det, &cfg);
+  steady_init(&s_steady);
   s_since_valid = s_idle = s_since_draw = 0;
   s_resume_on_focus = false;
   probe_reset(now_ms());
+  est_reset();
   const MicCaptureHandlers handlers = { .data = mic_data, .stopped = mic_stopped };
   s_error = mic_capture_start(handlers, NULL);
   if (s_error == MicCaptureStartOk) {

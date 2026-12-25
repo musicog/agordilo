@@ -32,7 +32,8 @@ speech and music", *JASA* 111(4), 2002); the code is original.
 ## Layout
 
 - `src/c/core/`: portable C99, no Pebble headers: the pitch detector
-  (`pitch.c`) and the tuning tables and cents arithmetic (`tuning.c`).
+  (`pitch.c`), the check that only lets steady pitches through (`steady.c`),
+  and the tuning tables and cents arithmetic (`tuning.c`).
 - `src/c/main.c`: the watch app.
 - `test/`: host tests for the core, on synthetic plucked strings.
 

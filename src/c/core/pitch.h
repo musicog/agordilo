@@ -79,3 +79,6 @@ void pitch_init(PitchDetector *d, const PitchConfig *cfg);
 // a 320-sample frame); *out then holds the latest result, with onset set if
 // any analysis in this call saw a pluck. out may be NULL.
 int pitch_process(PitchDetector *d, const int16_t *samples, size_t n, PitchResult *out);
+
+// Median of 1 <= n <= PITCH_SMOOTH values.
+float pitch_median(const float *v, int n);
