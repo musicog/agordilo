@@ -76,7 +76,44 @@ static void on_reading(float hz) {
   }
 }
 
-static void mic_data(const int16_t *samples, size_t sample_count, void *context) {
+// --- timing probe (prototype) -------------------------------------------------
+// Logs every 5 s how long the detector takes per microphone frame, and how many
+// samples arrived against the wall clock (16 per ms; fewer means dropped frames).
+// Read it with `pebble logs`. The apps are built without hardware floating point.
+
+#define PROBE_PERIOD_MS 5000
+
+static int64_t s_probe_start;
+static int s_probe_frames, s_probe_samples, s_probe_busy, s_probe_max;
+
+static int64_t now_ms(void) {
+  time_t s;
+  uint16_t ms;
+  time_ms(&s, &ms);
+  return (int64_t)s * 1000 + ms;
+}
+
+static void probe_reset(int64_t now) {
+  s_probe_start = now;
+  s_probe_frames = s_probe_samples = s_probe_busy = s_probe_max = 0;
+}
+
+static void probe_add(int64_t t0, int64_t t1, size_t samples) {
+  const int busy = (int)(t1 - t0);
+  s_probe_frames++;
+  s_probe_samples += (int)samples;
+  s_probe_busy += busy;
+  if (busy > s_probe_max) s_probe_max = busy;
+  const int wall = (int)(t1 - s_probe_start);
+  if (wall < PROBE_PERIOD_MS) return;
+  const int avg100 = s_probe_busy * 100 / s_probe_frames;
+  APP_LOG(APP_LOG_LEVEL_INFO, "dsp: %d frames, %d of %d samples, busy %d.%02d ms avg, %d max, %d%% load",
+          s_probe_frames, s_probe_samples, wall * 16, avg100 / 100, avg100 % 100, s_probe_max,
+          s_probe_busy * 100 / wall);
+  probe_reset(t1);
+}
+
+static void handle_frame(const int16_t *samples, size_t sample_count) {
   PitchResult r;
   const int analyses = pitch_process(&s_det, samples, sample_count, &r);
   if (analyses == 0) return;
@@ -95,6 +132,12 @@ static void mic_data(const int16_t *samples, size_t sample_count, void *context)
   }
 }
 
+static void mic_data(const int16_t *samples, size_t sample_count, void *context) {
+  const int64_t t0 = now_ms();
+  handle_frame(samples, sample_count);
+  probe_add(t0, now_ms(), sample_count);
+}
+
 static void mic_stopped(MicCaptureStopReason reason, void *context) {
   if (reason == MicCaptureStopReasonPermissionRevoked) {
     s_error = MicCaptureStartErrPermissionDenied;
@@ -111,6 +154,7 @@ static void start_listening(void) {
   pitch_init(&s_det, &cfg);
   s_since_valid = s_idle = s_since_draw = 0;
   s_resume_on_focus = false;
+  probe_reset(now_ms());
   const MicCaptureHandlers handlers = { .data = mic_data, .stopped = mic_stopped };
   s_error = mic_capture_start(handlers, NULL);
   if (s_error == MicCaptureStartOk) {
