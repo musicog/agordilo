@@ -9,7 +9,8 @@
 #include "core/tuning.h"
 
 #define FRAME_MS 20         // one detector analysis per microphone frame
-#define HOLD_FRAMES 100     // keep showing a reading 2 s after the last valid one
+#define DIM_FRAMES 100      // dim the reading 2 s after the last valid one: no longer live
+#define HOLD_FRAMES 500     // ... and keep showing it until 10 s after
 #define IDLE_FRAMES 4500    // stop listening after 90 s without a reading (battery)
 #define REDRAW_FRAMES 5     // refresh a running reading at most every 100 ms
 #define IN_TUNE_CENTS 3
@@ -40,6 +41,7 @@ static int s_since_draw;
 static int s_string;  // index into the tuning, 5th string first
 static int s_cents;   // rounded, positive = sharp
 static int s_hz10;    // tenths of a hertz
+static bool s_dimmed; // held from a while ago, not live
 
 #define COLOR_DIM PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite)
 #define COLOR_OFF PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite)
@@ -66,7 +68,8 @@ static void on_reading(float hz) {
   const int hz10 = (int)(hz * 10.0f + 0.5f);
   s_since_valid = 0;
   s_idle = 0;
-  const bool changed = s_state != ST_READING || idx != s_string;
+  const bool changed = s_state != ST_READING || s_dimmed || idx != s_string;
+  s_dimmed = false;
   s_string = idx;
   s_cents = c;
   s_hz10 = hz10;
@@ -124,8 +127,13 @@ static void handle_frame(const int16_t *samples, size_t sample_count) {
   }
   s_since_valid += analyses;
   s_idle += analyses;
-  if (s_state == ST_READING && s_since_valid >= HOLD_FRAMES) {
-    set_state(ST_LISTENING);
+  if (s_state == ST_READING) {
+    if (s_since_valid >= HOLD_FRAMES) {
+      set_state(ST_LISTENING);
+    } else if (s_since_valid >= DIM_FRAMES && !s_dimmed) {
+      s_dimmed = true;
+      set_state(ST_READING);
+    }
   }
   if (s_idle >= IDLE_FRAMES) {
     stop_listening(ST_PAUSED);
@@ -203,13 +211,18 @@ static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
   }
   snprintf(hz, sizeof(hz), "%d.%d Hz", s_hz10 / 10, s_hz10 % 10);
 
+  // A held reading loses its colour; without colour, the top line says so.
+  const GColor main_color = s_dimmed ? COLOR_DIM : GColorWhite;
+  const GColor cents_color = s_dimmed ? COLOR_DIM : in_tune ? COLOR_ON : COLOR_OFF;
+  const char *top = s_dimmed ? PBL_IF_COLOR_ELSE(t->name, "last reading") : t->name;
+
   const int total = 22 + 50 + 24 + 34 + 28;
   int y = b.origin.y + (b.size.h - total) / 2;
-  text_line(ctx, t->name, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
+  text_line(ctx, top, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
   y -= 6;  // Bitham sits low in its line box
-  text_line(ctx, note, FONT_KEY_BITHAM_42_BOLD, GColorWhite, b, 0, &y, 56);
-  text_line(ctx, label, FONT_KEY_GOTHIC_18, GColorWhite, b, 0, &y, 24);
-  text_line(ctx, cents, FONT_KEY_GOTHIC_28_BOLD, in_tune ? COLOR_ON : COLOR_OFF, b, 0, &y, 34);
+  text_line(ctx, note, FONT_KEY_BITHAM_42_BOLD, main_color, b, 0, &y, 56);
+  text_line(ctx, label, FONT_KEY_GOTHIC_18, main_color, b, 0, &y, 24);
+  text_line(ctx, cents, FONT_KEY_GOTHIC_28_BOLD, cents_color, b, 0, &y, 34);
   text_line(ctx, hz, FONT_KEY_GOTHIC_24, COLOR_DIM, b, 0, &y, 28);
 }
 
