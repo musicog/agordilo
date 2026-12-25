@@ -4,17 +4,18 @@
 
 // Half-band low-pass: windowed sinc (Blackman), 27 taps, -0.15 dB at 3 kHz,
 // -6 dB at 4 kHz, below -35 dB from 5 kHz. Only the centre and odd taps are
-// non-zero; listed for offsets 0, 1, 3, ... 13. test/test_pitch.c checks the
-// resulting pass- and stopband.
+// non-zero; listed in Q15 for offsets 0, 1, 3, ... 13. test/test_pitch.c checks
+// the resulting pass- and stopband.
+//
+// The absolute values of all taps sum to 1.441, so a 32-bit accumulator cannot
+// overflow (at most 1.441 * 2^30), but the output can exceed int16: saturate.
 #define DECIM_MID 13
-static const float k_decim_centre = 0.500004637f;
-static const float k_decim_odd[7] = {
-  0.312633322f, -0.090106922f, 0.040107418f, -0.017917030f,
-  0.007100857f, -0.002230286f, 0.000410323f,
-};
+static const int32_t k_decim_centre = 16384;
+static const int32_t k_decim_odd[7] = { 10244, -2953, 1314, -587, 233, -73, 13 };
 
 #define FLOOR_RISE 1.0116f   // per 20 ms hop: 0.05 dB
 #define SEARCH_MARGIN 1.06f  // search a semitone beyond the reported range
+#define FULL_SCALE_SQ 1073741824.0f  // 32768^2
 #define BUF_START (2 * PITCH_SPAN)
 #define BUF_CAP (2 * (PITCH_SPAN + PITCH_HOP))
 
@@ -59,15 +60,18 @@ void pitch_init(PitchDetector *d, const PitchConfig *cfg) {
   d->fill = BUF_START;  // start with silence: first analysis after one hop
 }
 
-static float lowpass(const PitchDetector *d) {
+static int16_t lowpass(const PitchDetector *d) {
   // Contiguous window of the last PITCH_DECIM_TAPS input samples, oldest first.
-  const float *w = &d->hist[d->hist_pos + 1];
-  float y = k_decim_centre * w[DECIM_MID];
+  const int16_t *w = &d->hist[d->hist_pos + 1];
+  int32_t y = (1 << 14) + k_decim_centre * w[DECIM_MID];
   for (int k = 0; k < 7; k++) {
     const int off = 2 * k + 1;
     y += k_decim_odd[k] * (w[DECIM_MID - off] + w[DECIM_MID + off]);
   }
-  return y;
+  y >>= 15;  // arithmetic shift on every compiler we use
+  if (y > INT16_MAX) y = INT16_MAX;
+  if (y < INT16_MIN) y = INT16_MIN;
+  return (int16_t)y;
 }
 
 // Median of n <= PITCH_SMOOTH values (insertion sort on a copy).
@@ -91,14 +95,25 @@ static float parabola(float a, float b, float c) {
   return delta;
 }
 
-// Difference function on the filtered 16 kHz signal at lag L over 2W samples.
-static float diff16(const float *x, int lag) {
-  float s = 0.0f;
-  for (int j = 0; j < 2 * PITCH_WINDOW; j++) {
-    const float e = x[j] - x[j + lag];
-    s += e * e;
+// Difference function: the sum over n terms, `step` samples apart, of the squared
+// difference between x and x delayed by `lag` samples. A single square can reach
+// 65535^2, just under 2^32, so both the product and the sum are 64-bit (one
+// SMLAL instruction on the watch).
+static float diff_sum(const int16_t *x, int lag, int n, int step) {
+  const int16_t *y = x + lag;
+  int64_t s = 0;
+  for (; n > 0; n--) {
+    const int32_t e = *x - *y;
+    s += (int64_t)e * e;
+    x += step;
+    y += step;
   }
-  return s;
+  return (float)s;
+}
+
+// On the filtered 16 kHz signal, over the same 32 ms as the coarse search.
+static float diff16(const int16_t *x, int lag) {
+  return diff_sum(x, lag, 2 * PITCH_WINDOW, 1);
 }
 
 // YIN steps 3 and 4: cumulative mean normalised difference, then the first
@@ -127,17 +142,10 @@ static float estimate(PitchDetector *d, float *conf) {
   const int W = PITCH_WINDOW;
   const int tmax = d->tau_max;
   // x is the filtered 16 kHz signal; x[2j] is the 8 kHz signal.
-  const float *x = d->f16 + BUF_START - 2 * (W + tmax + 2);
+  const int16_t *x = d->f16 + BUF_START - 2 * (W + tmax + 2);
 
   // Coarse: difference function at 8 kHz, up to tmax + 1.
-  for (int tau = 1; tau <= tmax + 1; tau++) {
-    float s = 0.0f;
-    for (int j = 0; j < W; j++) {
-      const float e = x[2 * j] - x[2 * (j + tau)];
-      s += e * e;
-    }
-    d->diff[tau] = s;
-  }
+  for (int tau = 1; tau <= tmax + 1; tau++) d->diff[tau] = diff_sum(x, 2 * tau, W, 2);
   int tau = pick_yin(d);
   if (tau < 0) {
     *conf = 0.0f;
@@ -188,10 +196,10 @@ static void analyse(PitchDetector *d) {
   memset(&r, 0, sizeof(r));
 
   // Hop energy from the newest 20 ms at 8 kHz.
-  const float *hop = d->f16 + BUF_START - 2 * PITCH_HOP;
-  float energy = 0.0f;
-  for (int i = 0; i < 2 * PITCH_HOP; i += 2) energy += hop[i] * hop[i];
-  energy /= PITCH_HOP;
+  const int16_t *hop = d->f16 + BUF_START - 2 * PITCH_HOP;
+  int64_t sum = 0;
+  for (int i = 0; i < 2 * PITCH_HOP; i += 2) sum += (int32_t)hop[i] * hop[i];
+  const float energy = (float)sum * (1.0f / (PITCH_HOP * FULL_SCALE_SQ));  // full scale = 1
   r.level = sqrt_pos(energy);
 
   const bool gate = energy >= d->cfg.gate_rms * d->cfg.gate_rms;
@@ -233,13 +241,12 @@ int pitch_process(PitchDetector *d, const int16_t *samples, size_t n, PitchResul
   int analyses = 0;
   bool onset = false;
   for (size_t i = 0; i < n; i++) {
-    d->hist_pos = (d->hist_pos + 1) % PITCH_DECIM_TAPS;
-    const float s = (float)samples[i] * (1.0f / 32768.0f);
-    d->hist[d->hist_pos] = s;
-    d->hist[d->hist_pos + PITCH_DECIM_TAPS] = s;
+    if (++d->hist_pos == PITCH_DECIM_TAPS) d->hist_pos = 0;
+    d->hist[d->hist_pos] = samples[i];
+    d->hist[d->hist_pos + PITCH_DECIM_TAPS] = samples[i];
     d->f16[d->fill++] = lowpass(d);
     if (d->fill == BUF_CAP) {
-      memmove(d->f16, d->f16 + 2 * PITCH_HOP, BUF_START * sizeof(float));
+      memmove(d->f16, d->f16 + 2 * PITCH_HOP, BUF_START * sizeof(d->f16[0]));
       d->fill = BUF_START;
       analyse(d);
       analyses++;

@@ -10,6 +10,10 @@
 // from the paper, plus a preference for sub-multiples of the chosen period to
 // avoid octave-down errors in noise.
 //
+// The per-sample work (filter, hop energy, difference functions) is integer:
+// the Pebble SDK builds without hardware floating point. Only the few hundred
+// operations per analysis that follow are float.
+//
 // Portable C99: no Pebble headers, no libm, no allocation.
 #pragma once
 
@@ -52,12 +56,13 @@ typedef struct {
   PitchConfig cfg;
   int tau_min, tau_max;
   // filter history: each sample is stored twice so a contiguous window always exists
-  float hist[2 * PITCH_DECIM_TAPS];
+  int16_t hist[2 * PITCH_DECIM_TAPS];
   int hist_pos;
-  // filtered 16 kHz signal, newest last; the 8 kHz signal is every second sample
-  float f16[2 * (PITCH_SPAN + PITCH_HOP)];
+  // filtered 16 kHz signal in input units, newest last; the 8 kHz signal is
+  // every second sample
+  int16_t f16[2 * (PITCH_SPAN + PITCH_HOP)];
   int fill;
-  float diff[PITCH_TAU_MAX + 2];  // difference function at 8 kHz
+  float diff[PITCH_TAU_MAX + 2];  // difference function at 8 kHz, input units squared
   float norm[PITCH_TAU_MAX + 2];  // periodicity, 1 - CMND (higher is better)
   float prev_energy;
   float noise_floor;
