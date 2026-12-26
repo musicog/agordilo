@@ -2,11 +2,13 @@
 
 #define FRAMES(ms) (((ms) + HINT_FRAME_MS - 1) / HINT_FRAME_MS)
 
-// Chosen on the wrist, in a blind quiz with the watch hand turning a peg.
-// Pulses under 80 ms could not be felt that way.
+// The far patterns and "in tune" were chosen on the wrist, in a blind quiz with the
+// watch hand turning a peg. Pulses under 80 ms could not be felt that way.
 const HintPattern g_hint_patterns[HINT_KINDS] = {
-  [HINT_HIGHER] = { 5, { 80, 120, 80, 120, 80 } },
-  [HINT_LOWER] = { 3, { 320, 120, 320 } },
+  [HINT_HIGHER] = { 3, { 80, 120, 80 } },
+  [HINT_LOWER] = { 1, { 320 } },
+  [HINT_FAR_HIGHER] = { 5, { 80, 120, 80, 120, 80 } },
+  [HINT_FAR_LOWER] = { 3, { 320, 120, 320 } },
   [HINT_IN_TUNE] = { 21, { 80, 60, 80, 60, 80, 60, 80, 60, 80, 60, 80,
                            60, 80, 60, 80, 60, 80, 60, 80, 60, 80 } },
 };
@@ -68,6 +70,7 @@ static Hint decide(HintState *h, const Tuning *t, int string, float cents) {
   h->told = off <= HINT_IN_TUNE_CENTS;
   if (h->told) return HINT_IN_TUNE;
   if (off > (float)hint_limit(t, string, cents > 0.0f)) return HINT_NONE;
+  if (off > HINT_FAR_CENTS) return cents < 0.0f ? HINT_FAR_HIGHER : HINT_FAR_LOWER;
   return cents < 0.0f ? HINT_HIGHER : HINT_LOWER;
 }
 

@@ -109,7 +109,7 @@ static void on_reading(float hz) {
   const Hint hint = s_buzz ? hint_next(&s_hint, t, idx, cents) : HINT_NONE;
   if (hint != HINT_NONE) {
     buzz(hint);
-    static const char *const names[HINT_KINDS] = { "-", "higher", "lower", "in tune" };
+    static const char *const names[HINT_KINDS] = { "-", "higher", "lower", "far, higher", "far, lower", "in tune" };
     APP_LOG(APP_LOG_LEVEL_INFO, "buzz: %s, string %d, %d cents, %d.%d Hz", names[hint], idx, c,
             hz10 / 10, hz10 % 10);
   }

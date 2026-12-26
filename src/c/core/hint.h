@@ -1,6 +1,9 @@
 // Tuning by feel: decides what the watch says by vibration, and when the
 // microphone has to be ignored because the watch itself is buzzing.
 //
+// Short pulses mean higher, long ones lower, and one pulse more means far: a pulse
+// that is not felt changes the distance, never the direction.
+//
 // Direction is repeated while the string rings. "In tune" is said once, and
 // again only after a new pluck or once the string has left the zone. Far off,
 // the nearest string of the tuning may be the wrong one (a B3 more than a whole
@@ -25,6 +28,7 @@
 #define HINT_FRAME_MS 20
 #define HINT_IN_TUNE_CENTS 5  // readings between two buzzes vary by up to 5 cents
 #define HINT_LEAVE_CENTS 8    // after "in tune": how far off before giving a direction again
+#define HINT_FAR_CENTS 50     // beyond this, "far": a bold turn is safe
 #define HINT_MAX_CENTS 80     // no direction beyond this ...
 #define HINT_MOVE_CENTS 30    // ... or this much beyond the string's place in another tuning
 #define HINT_TAIL_MS 140      // the motor rings on after a buzz: ignore this too
@@ -32,7 +36,15 @@
 #define HINT_PLUCK_MS 320     // rest after a pluck: a string starts a few cents sharp
 #define HINT_MAX_SEGMENTS 21
 
-typedef enum { HINT_NONE, HINT_HIGHER, HINT_LOWER, HINT_IN_TUNE, HINT_KINDS } Hint;
+typedef enum {
+  HINT_NONE,
+  HINT_HIGHER,
+  HINT_LOWER,
+  HINT_FAR_HIGHER,
+  HINT_FAR_LOWER,
+  HINT_IN_TUNE,
+  HINT_KINDS
+} Hint;
 
 typedef enum {
   HINT_HEAR,    // use this frame

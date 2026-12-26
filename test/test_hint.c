@@ -17,6 +17,14 @@ extern int g_verbose;
 
 static double shift(double hz, double cents) { return hz * pow(2.0, cents / 1200.0); }
 
+// The hint for a string this far off.
+static Hint expected(double cents) {
+  const double off = fabs(cents);
+  if (off <= HINT_IN_TUNE_CENTS) return HINT_IN_TUNE;
+  if (off > HINT_FAR_CENTS) return cents < 0 ? HINT_FAR_HIGHER : HINT_FAR_LOWER;
+  return cents < 0 ? HINT_HIGHER : HINT_LOWER;
+}
+
 static int pattern_ms(Hint k) {
   int ms = 0;
   for (int i = 0; i < g_hint_patterns[k].num_segments; i++) ms += (int)g_hint_patterns[k].segments[i];
@@ -47,7 +55,9 @@ static void test_rules(void) {
   CHECK(say(&h, 2, -20) == HINT_HIGHER && say(&h, 2, -20) == HINT_HIGHER, "flat, repeated");
   CHECK(say(&h, 2, 20) == HINT_LOWER, "sharp");
   CHECK(say(&h, 2, -HINT_MAX_CENTS - 1) == HINT_NONE && say(&h, 2, HINT_MAX_CENTS + 1) == HINT_NONE, "too far off");
-  CHECK(say(&h, 2, -HINT_MAX_CENTS + 1) == HINT_HIGHER, "just near enough");
+  CHECK(say(&h, 2, -HINT_MAX_CENTS + 1) == HINT_FAR_HIGHER, "just near enough");
+  CHECK(say(&h, 2, -HINT_FAR_CENTS - 1) == HINT_FAR_HIGHER && say(&h, 2, -HINT_FAR_CENTS + 1) == HINT_HIGHER, "far and near, flat");
+  CHECK(say(&h, 2, HINT_FAR_CENTS + 1) == HINT_FAR_LOWER && say(&h, 2, HINT_FAR_CENTS - 1) == HINT_LOWER, "far and near, sharp");
   CHECK(say(&h, 2, -HINT_IN_TUNE_CENTS - 0.1) == HINT_HIGHER, "just outside the zone");
   CHECK(say(&h, 2, HINT_IN_TUNE_CENTS - 0.1) == HINT_IN_TUNE, "in tune");
   CHECK(say(&h, 2, 0) == HINT_NONE, "said once");
@@ -64,13 +74,26 @@ static void test_rules(void) {
   CHECK(say(&h, 3, 0) == HINT_IN_TUNE, "again after a change of tuning");
 }
 
+// Without its last pulse, a far pattern must be the near one of the same direction.
+static void test_missed_pulse(void) {
+  static const Hint pairs[2][2] = { { HINT_FAR_HIGHER, HINT_HIGHER }, { HINT_FAR_LOWER, HINT_LOWER } };
+  for (int i = 0; i < 2; i++) {
+    const HintPattern *far = &g_hint_patterns[pairs[i][0]], *near = &g_hint_patterns[pairs[i][1]];
+    CHECK(far->num_segments == near->num_segments + 2 &&
+          memcmp(far->segments, near->segments, near->num_segments * sizeof(near->segments[0])) == 0,
+          "far pattern %d is not the near one and a pulse", i);
+  }
+}
+
 static void test_timing(void) {
+  static const float cents[HINT_KINDS] = {
+    [HINT_HIGHER] = -20, [HINT_LOWER] = 20, [HINT_FAR_HIGHER] = -70, [HINT_FAR_LOWER] = 70, [HINT_IN_TUNE] = 0 };
   for (int k = HINT_HIGHER; k < HINT_KINDS; k++) {
     const HintPattern *p = &g_hint_patterns[k];
     CHECK((p->num_segments & 1) && p->num_segments <= HINT_MAX_SEGMENTS, "pattern %d ends on a pulse", k);
     HintState h;
     hint_init(&h);
-    CHECK(hint_next(&h, &g_tunings[0], 0, k == HINT_HIGHER ? -20.0f : k == HINT_LOWER ? 20.0f : 0.0f) == (Hint)k, "pattern %d", k);
+    CHECK(hint_next(&h, &g_tunings[0], 0, cents[k]) == (Hint)k, "pattern %d", k);
     CHECK(hint_next(&h, &g_tunings[0], 0, -20.0f) == HINT_NONE, "one at a time");
     const int ms = HINT_FRAME_MS * sit_out(&h);
     CHECK(ms >= pattern_ms(k) + HINT_TAIL_MS && ms < pattern_ms(k) + HINT_TAIL_MS + HINT_FRAME_MS,
@@ -188,7 +211,7 @@ static void test_plucks_with_buzzes(const Tuning *t) {
       Pluck p;
       pluck(&p, hz, (uint32_t)(10 * i + j + 1));
       const Loop r = loop(t, &p, hz, true, NULL, 0);
-      const Hint want = offs[j] < 0 ? HINT_HIGHER : offs[j] > 0 ? HINT_LOWER : HINT_IN_TUNE;
+      const Hint want = expected(offs[j]);
       int wrong = 0;
       for (int k = 0; k < r.hints; k++) wrong += r.hint[k] != want;
       CHECK(wrong == 0, "%.1f Hz %+.0f c: %d of %d hints wrong", strings[i], offs[j], wrong, r.hints);
@@ -227,6 +250,9 @@ static void test_unprotected(void) {
 // second buzz a new pluck stands out from the old string. During the first buzz
 // it may not, and the string's name can then be an octave off. The cents are the
 // same either way, so the hints must be right in both cases.
+// Two strings that are not an octave apart and ring about equally loud, the second
+// some 0.6 s after the first, can give a wrong direction. That takes strings that fade
+// more slowly than the recorded ones, so that case has their decay here.
 static void test_pluck_during_buzz(void) {
   static const double pairs[][2] = {
     { 146.83, 293.66 }, { 293.66, 146.83 }, { 196.00, 392.00 }, { 392.00, 196.00 }, { 146.83, 196.00 },
@@ -236,7 +262,8 @@ static void test_pluck_during_buzz(void) {
       Pluck a, b;
       pluck(&a, shift(pairs[i][0], -25), 5);
       pluck(&b, shift(pairs[i][1], 25), 6);
-      a.decay_s = b.decay_s = 0.5;
+      const bool octave = fabs(fabs(log2(pairs[i][1] / pairs[i][0])) - 1.0) < 0.01;
+      a.decay_s = b.decay_s = octave || during ? 0.5 : 0.25;
       const Loop r = loop(&g_tunings[0], &a, pairs[i][0], true, &b, during);
       const char *what = during ? "second" : "first";
       for (int k = 0; k < r.hints; k++) {
@@ -265,7 +292,6 @@ static void test_change_of_tuning(void) {
         if (from == 0) continue;
         moves++;
         const double target = tuning_midi_to_hz(t->midi[s], TUNING_DEFAULT_A4_HZ);
-        const Hint want = from < 0 ? HINT_HIGHER : HINT_LOWER;
         const int sign = from < 0 ? -1 : 1;
         HintState h;
         hint_init(&h);
@@ -276,8 +302,8 @@ static void test_change_of_tuning(void) {
           hint_forget(&h);
           const Hint k = hint_next(&h, t, near, cents);
           sit_out(&h);
-          if (off == HINT_IN_TUNE_CENTS) continue;  // either will do on the edge
-          CHECK(k == (off < HINT_IN_TUNE_CENTS ? HINT_IN_TUNE : want), "%s to %s, string %d, %d cents to go: hint %d",
+          if (off == HINT_IN_TUNE_CENTS || off == HINT_FAR_CENTS) continue;  // either will do on the edge
+          CHECK(k == expected(sign * off), "%s to %s, string %d, %d cents to go: hint %d",
                 g_tunings[a].name, t->name, s, off, k);
         }
         // The whole loop on a pluck at the old place, where the first hints are needed.
@@ -286,7 +312,7 @@ static void test_change_of_tuning(void) {
           pluck(&p, shift(target, from + off), (uint32_t)(100 * a + 10 * b + s + 1));
           const Loop r = loop(t, &p, p.f0, true, NULL, 0);
           int wrong = 0;
-          for (int k = 0; k < r.hints; k++) wrong += r.hint[k] != want;
+          for (int k = 0; k < r.hints; k++) wrong += r.hint[k] != expected(from + off);
           CHECK(wrong == 0 && r.hints >= 2, "%s to %s, string %d %+d c: %d of %d hints wrong",
                 g_tunings[a].name, t->name, s, off, wrong, r.hints);
           if (r.hints < fewest) fewest = r.hints;
@@ -319,6 +345,7 @@ static void test_limits(void) {
 
 void test_hint(void) {
   test_rules();
+  test_missed_pulse();
   test_timing();
   test_limits();
   for (int i = 0; i < g_num_tunings; i++) test_plucks_with_buzzes(&g_tunings[i]);

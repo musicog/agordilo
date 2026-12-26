@@ -20,8 +20,10 @@ the choice.
 
 | Vibration | Meaning |
 |---|---|
-| three short | tune higher |
-| two long | tune lower |
+| two short | tune higher |
+| one long | tune lower |
+| three short | tune higher, more than 50 cents |
+| two long | tune lower, more than 50 cents |
 | a fast run of eleven | in tune (within 5 cents) |
 
 The direction is repeated while the string rings; "in tune" comes once per
