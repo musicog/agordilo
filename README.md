@@ -5,8 +5,23 @@ round Pebble Round 2. *Agordilo* is Esperanto for "tuner".
 
 **Status:** first prototype. It listens, finds the nearest string of open G
 tuning (gDGBD), and shows its offset in cents and the measured frequency.
-Other tunings, haptic feedback, a by-ear mode and an adjustable A4 reference
-are planned.
+It also says by vibration which way to turn the peg. Other tunings, a by-ear
+mode and an adjustable A4 reference are planned.
+
+## Tuning by feel
+
+| Vibration | Meaning |
+|---|---|
+| three short | tune higher |
+| two long | tune lower |
+| a fast run of eleven | in tune (within 5 cents) |
+
+The direction is repeated while the string rings; "in tune" comes once per
+pluck. More than 80 cents off, the watch stays still, because it cannot be sure
+which string is meant: look at the screen. **Up** turns the vibrations off and
+on, and the watch remembers the setting. Notifications vibrate too; the watch's
+Quiet Time holds them back but lets the tuner's own vibrations through, so the
+start screen suggests it while it is off.
 
 ## Development
 
@@ -33,7 +48,8 @@ speech and music", *JASA* 111(4), 2002); the code is original.
 
 - `src/c/core/`: portable C99, no Pebble headers: the pitch detector
   (`pitch.c`), the check that only lets steady pitches through (`steady.c`),
-  and the tuning tables and cents arithmetic (`tuning.c`).
+  the rules for the vibrations (`hint.c`), and the tuning tables and cents
+  arithmetic (`tuning.c`).
 - `src/c/main.c`: the watch app.
 - `test/`: host tests for the core, on synthetic plucked strings.
 

@@ -84,6 +84,38 @@ static void test_octave_hold(void) {
   CHECK(fabs(s.held_hz - 246.9) < 0.01, "D4 to B3, got %.1f", s.held_hz);
 }
 
+// After a gap: a shorter run near the held reading, the full run elsewhere or later.
+static void test_resume(void) {
+  SteadyPitch s;
+  steady_init(&s);
+  steady_resume(&s);
+  CHECK(feed_n(&s, 196.0, STEADY_RUN - 1) == 0, "nothing held: full run");
+  for (int sign = -1; sign <= 1; sign += 2) {
+    for (int far = 0; far <= 1; far++) {
+      steady_init(&s);
+      feed_n(&s, 196.0, STEADY_RUN);
+      steady_resume(&s);
+      const double hz = shift(196.0, sign * (STEADY_NEAR_CENTS + (far ? 1.0 : -1.0)));
+      const int need = far ? STEADY_RUN : STEADY_SHORT_RUN;
+      CHECK(feed_n(&s, hz, need - 1) == 0, "%s, %+d: too short a run", far ? "far" : "near", sign);
+      CHECK(feed_n(&s, hz, 1) == 1 && fabs(s.held_hz - hz) < 0.01, "%s, %+d: full run", far ? "far" : "near", sign);
+    }
+  }
+  // The octave is still held: the open string that rings along is folded back.
+  steady_init(&s);
+  feed_n(&s, 392.0, STEADY_RUN);
+  steady_resume(&s);
+  CHECK(feed_n(&s, 196.0, STEADY_SHORT_RUN) == 1 && fabs(s.held_hz - 392.0) < 0.01, "octave held, got %.1f", s.held_hz);
+  // Without a gap, or long after it, the short run does not count.
+  feed_n(&s, 392.0, STEADY_SHORT_FOR);
+  feed(&s, 0.0, false);
+  CHECK(feed_n(&s, 392.0, STEADY_RUN - 1) == 0, "long after the gap");
+  // Nor does it after a new pluck.
+  steady_resume(&s);
+  feed(&s, 392.0, true);
+  CHECK(feed_n(&s, 392.0, STEADY_RUN - 2) == 0, "new pluck");
+}
+
 typedef struct {
   int valid, shown;      // detector readings, and those the steady check lets through
   double worst_cents;    // largest error of a shown reading
@@ -188,6 +220,7 @@ static void test_plucks_get_through(void) {
 void test_steady(void) {
   test_run_length_and_spread();
   test_octave_hold();
+  test_resume();
   test_glides();
   test_plucks_get_through();
 }

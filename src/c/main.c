@@ -1,10 +1,12 @@
 // Agordilo Banjo Tuner: first prototype screen.
 //
 // Listens on the watch microphone, shows the nearest string of the tuning,
-// its offset in cents and the measured frequency. The pitch detector and
+// its offset in cents and the measured frequency, and says by vibration which
+// way to turn the peg. The pitch detector, the rules for the vibrations and the
 // tuning tables live in src/c/core (portable C, tested on the host).
 #include <pebble.h>
 
+#include "core/hint.h"
 #include "core/pitch.h"
 #include "core/steady.h"
 #include "core/tuning.h"
@@ -15,6 +17,10 @@
 #define IDLE_FRAMES 4500    // stop listening after 90 s without a reading (battery)
 #define REDRAW_FRAMES 5     // refresh a running reading at most every 100 ms
 #define IN_TUNE_CENTS 3
+#define FOCUS_REST_MS 1000  // no buzz this soon after a notification: its own would confuse
+#define NOTICE_MS 1500      // how long "buzz on" or "buzz off" stays after pressing Up
+
+#define PERSIST_BUZZ 1  // storage key; absent means on
 
 typedef enum {
   ST_LISTENING,  // microphone on, no current reading
@@ -29,6 +35,9 @@ static Layer *s_canvas;
 
 static PitchDetector s_det;
 static SteadyPitch s_steady;
+static HintState s_hint;
+static bool s_buzz = true;    // the user wants vibrations
+static AppTimer *s_notice;    // running while the notice is on screen
 static State s_state;
 static MicCaptureStartResult s_error;
 static bool s_resume_on_focus;
@@ -61,6 +70,21 @@ static void stop_listening(State next) {
   set_state(next);
 }
 
+// --- vibration ----------------------------------------------------------------
+
+// Quiet Time is not checked: whoever opens the tuner wants its buzzes, and may
+// have turned Quiet Time on to keep those of notifications away.
+static void buzz(Hint hint) {
+  const HintPattern *p = &g_hint_patterns[hint];
+  vibes_enqueue_custom_pattern((VibePattern){ .durations = p->segments, .num_segments = p->num_segments });
+}
+
+static void stop_buzz(void) {
+  if (s_hint.deaf == 0) return;  // not ours, if anything is buzzing
+  vibes_cancel();
+  hint_cancel(&s_hint);
+}
+
 static void on_reading(float hz) {
   const Tuning *t = &g_tunings[s_tuning];
   float cents = 0.0f;
@@ -75,7 +99,15 @@ static void on_reading(float hz) {
   s_string = idx;
   s_cents = c;
   s_hz10 = hz10;
-  if (changed || s_since_draw >= REDRAW_FRAMES) {
+  const Hint hint = s_buzz ? hint_next(&s_hint, idx, cents) : HINT_NONE;
+  if (hint != HINT_NONE) {
+    buzz(hint);
+    static const char *const names[HINT_KINDS] = { "-", "higher", "lower", "in tune" };
+    APP_LOG(APP_LOG_LEVEL_INFO, "buzz: %s, string %d, %d cents, %d.%d Hz", names[hint], idx, c,
+            hz10 / 10, hz10 % 10);
+  }
+  // Nothing new is heard during a buzz: show the reading it stands for.
+  if (changed || hint != HINT_NONE || s_since_draw >= REDRAW_FRAMES) {
     s_since_draw = 0;
     set_state(ST_READING);
   }
@@ -159,20 +191,10 @@ static void est_add(const PitchResult *r, int analyses) {
   }
 }
 
-// Returns the number of analyses run; *out then holds the latest result.
-static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult *out) {
-  PitchResult r;
-  const int analyses = pitch_process(&s_det, samples, sample_count, &r);
-  if (analyses == 0) return 0;
-  *out = r;
-  s_since_draw += analyses;
-  float hz;
-  if (steady_add(&s_steady, &r, &hz)) {
-    on_reading(hz);
-    return analyses;
-  }
-  s_since_valid += analyses;
-  s_idle += analyses;
+// Time passes without a reading: dim it, take it away, and at last stop listening.
+static void no_reading(int frames) {
+  s_since_valid += frames;
+  s_idle += frames;
   if (s_state == ST_READING) {
     if (s_since_valid >= HOLD_FRAMES) {
       set_state(ST_LISTENING);
@@ -183,6 +205,34 @@ static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult
   }
   if (s_idle >= IDLE_FRAMES) {
     stop_listening(ST_PAUSED);
+  }
+}
+
+// Returns the number of analyses run; *out then holds the latest result.
+static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult *out) {
+  switch (hint_listen(&s_hint)) {
+    case HINT_IGNORE:
+      s_since_draw++;
+      no_reading(1);
+      return 0;
+    case HINT_RESUME:
+      pitch_resume(&s_det);
+      steady_resume(&s_steady);
+      break;
+    case HINT_HEAR:
+      break;
+  }
+  PitchResult r;
+  const int analyses = pitch_process(&s_det, samples, sample_count, &r);
+  if (analyses == 0) return 0;
+  *out = r;
+  s_since_draw += analyses;
+  if (r.onset) hint_pluck(&s_hint);
+  float hz;
+  if (steady_add(&s_steady, &r, &hz)) {
+    on_reading(hz);
+  } else {
+    no_reading(analyses);
   }
   return analyses;
 }
@@ -196,6 +246,7 @@ static void mic_data(const int16_t *samples, size_t sample_count, void *context)
 }
 
 static void mic_stopped(MicCaptureStopReason reason, void *context) {
+  stop_buzz();
   if (reason == MicCaptureStopReasonPermissionRevoked) {
     s_error = MicCaptureStartErrPermissionDenied;
     set_state(ST_MIC_OFF);
@@ -210,6 +261,7 @@ static void start_listening(void) {
   pitch_default_config(&cfg);
   pitch_init(&s_det, &cfg);
   steady_init(&s_steady);
+  hint_init(&s_hint);
   s_since_valid = s_idle = s_since_draw = 0;
   s_resume_on_focus = false;
   probe_reset(now_ms());
@@ -224,12 +276,20 @@ static void start_listening(void) {
 }
 
 static void did_focus(bool in_focus) {
+  layer_mark_dirty(s_canvas);  // Quiet Time may have changed meanwhile
   if (in_focus && s_resume_on_focus && s_state == ST_PAUSED) {
     start_listening();
+    hint_rest(&s_hint, FOCUS_REST_MS);
   }
 }
 
 // --- drawing ----------------------------------------------------------------
+
+// The top line of every screen: the tuning, or for a moment the answer to Up.
+static const char *top_text(const Tuning *t) {
+  if (s_notice) return s_buzz ? "buzz on" : "buzz off";
+  return s_state == ST_READING && s_dimmed ? PBL_IF_COLOR_ELSE(t->name, "last reading") : t->name;
+}
 
 // Draws one centred line (or a wrapped block) of `h` pixels at *y, then moves *y down.
 static void text_line(GContext *ctx, const char *text, const char *font_key, GColor color,
@@ -265,11 +325,10 @@ static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
   // A held reading loses its colour; without colour, the top line says so.
   const GColor main_color = s_dimmed ? COLOR_DIM : GColorWhite;
   const GColor cents_color = s_dimmed ? COLOR_DIM : in_tune ? COLOR_ON : COLOR_OFF;
-  const char *top = s_dimmed ? PBL_IF_COLOR_ELSE(t->name, "last reading") : t->name;
 
   const int total = 22 + 50 + 24 + 34 + 28;
   int y = b.origin.y + (b.size.h - total) / 2;
-  text_line(ctx, top, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
+  text_line(ctx, top_text(t), FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
   y -= 6;  // Bitham sits low in its line box
   text_line(ctx, note, FONT_KEY_BITHAM_42_BOLD, main_color, b, 0, &y, 56);
   text_line(ctx, label, FONT_KEY_GOTHIC_18, main_color, b, 0, &y, 24);
@@ -283,7 +342,7 @@ static void draw_message(GContext *ctx, GRect b, const Tuning *t, const char *he
   const int detail_h = detail ? 50 : 0;
   const int total = 22 + 36 + detail_h + (footer ? 24 : 0);
   int y = b.origin.y + (b.size.h - total) / 2;
-  text_line(ctx, t->name, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
+  text_line(ctx, top_text(t), FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 22);
   text_line(ctx, headline, FONT_KEY_GOTHIC_28_BOLD, GColorWhite, b, inset / 2, &y, 36);
   if (detail) text_line(ctx, detail, FONT_KEY_GOTHIC_18, GColorWhite, b, inset, &y, detail_h);
   if (footer) text_line(ctx, footer, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, 24);
@@ -295,20 +354,26 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   // The microphone indicator obstructs part of the screen while listening.
   const GRect b = layer_get_unobstructed_bounds(layer);
   const Tuning *t = &g_tunings[s_tuning];
-  char spelled[2 * TUNING_MAX_STRINGS];
+  char spelled[2 * TUNING_MAX_STRINGS + 24];
   int n = 0;
   for (int i = 0; i < t->num_strings; i++) {
     if (i) spelled[n++] = ' ';
     spelled[n++] = t->spelling[i];
   }
   spelled[n] = '\0';
+  // An app can read Quiet Time but not set it. It holds back the buzzes of
+  // notifications, which could be taken for ours, and lets ours through.
+  if (s_buzz && !quiet_time_is_active()) {
+    snprintf(spelled + n, sizeof(spelled) - n, "\nTip: use Quiet Time");
+  }
 
   switch (s_state) {
     case ST_READING:
       draw_reading(ctx, b, t);
       break;
     case ST_LISTENING:
-      draw_message(ctx, b, t, "Pluck a string", spelled, "listening");
+      draw_message(ctx, b, t, "Pluck a string", spelled,
+                   s_buzz ? "listening, buzz on" : "listening, buzz off");
       break;
     case ST_PAUSED:
       draw_message(ctx, b, t, "Paused", "Press Select to listen again", NULL);
@@ -333,7 +398,23 @@ static void select_click(ClickRecognizerRef recognizer, void *context) {
   }
 }
 
+static void notice_over(void *context) {
+  s_notice = NULL;
+  layer_mark_dirty(s_canvas);
+}
+
+static void up_click(ClickRecognizerRef recognizer, void *context) {
+  s_buzz = !s_buzz;
+  persist_write_bool(PERSIST_BUZZ, s_buzz);
+  if (!s_buzz) stop_buzz();
+  if (!s_notice || !app_timer_reschedule(s_notice, NOTICE_MS)) {
+    s_notice = app_timer_register(NOTICE_MS, notice_over, NULL);
+  }
+  layer_mark_dirty(s_canvas);
+}
+
 static void click_config(void *context) {
+  window_single_click_subscribe(BUTTON_ID_UP, up_click);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
 }
 
@@ -356,6 +437,7 @@ static void window_unload(Window *window) {
 }
 
 static void init(void) {
+  if (persist_exists(PERSIST_BUZZ)) s_buzz = persist_read_bool(PERSIST_BUZZ);
   s_window = window_create();
   window_set_background_color(s_window, GColorBlack);
   window_set_click_config_provider(s_window, click_config);
@@ -366,6 +448,7 @@ static void init(void) {
 }
 
 static void deinit(void) {
+  stop_buzz();
   mic_capture_stop();
   app_focus_service_unsubscribe();
   window_destroy(s_window);

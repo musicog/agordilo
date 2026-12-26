@@ -60,6 +60,15 @@ void pitch_init(PitchDetector *d, const PitchConfig *cfg) {
   d->fill = BUF_START;  // start with silence: first analysis after one hop
 }
 
+void pitch_resume(PitchDetector *d) {
+  memset(d->hist, 0, sizeof(d->hist));
+  memset(d->f16, 0, sizeof(d->f16));
+  d->fill = BUF_START;
+  d->num_recent = 0;
+  d->holdoff = 0;
+  d->settling = PITCH_SETTLE_HOPS;  // prev_energy stays: the level before the gap
+}
+
 static int16_t lowpass(const PitchDetector *d) {
   // Contiguous window of the last PITCH_DECIM_TAPS input samples, oldest first.
   const int16_t *w = &d->hist[d->hist_pos + 1];
@@ -201,6 +210,12 @@ static void analyse(PitchDetector *d) {
   for (int i = 0; i < 2 * PITCH_HOP; i += 2) sum += (int32_t)hop[i] * hop[i];
   const float energy = (float)sum * (1.0f / (PITCH_HOP * FULL_SCALE_SQ));  // full scale = 1
   r.level = sqrt_pos(energy);
+
+  if (d->settling > 0) {
+    d->settling--;
+    d->last = r;
+    return;
+  }
 
   const bool gate = energy >= d->cfg.gate_rms * d->cfg.gate_rms;
   r.onset = gate && energy > d->cfg.onset_ratio * d->prev_energy;

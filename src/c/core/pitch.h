@@ -30,6 +30,7 @@
 #define PITCH_SPAN (PITCH_WINDOW + PITCH_TAU_MAX + 2)
 #define PITCH_DECIM_TAPS 27
 #define PITCH_SMOOTH 5                      // readings in the median (100 ms)
+#define PITCH_SETTLE_HOPS 2                 // hops after a gap whose analysis would span it
 
 typedef struct {
   float min_hz;          // reported range; min_hz >= PITCH_FLOOR_HZ
@@ -67,6 +68,7 @@ typedef struct {
   float prev_energy;
   float noise_floor;
   int holdoff;
+  int settling;  // hops left to skip after pitch_resume
   float recent[PITCH_SMOOTH];
   int num_recent;
   PitchResult last;
@@ -79,6 +81,13 @@ void pitch_init(PitchDetector *d, const PitchConfig *cfg);
 // a 320-sample frame); *out then holds the latest result, with onset set if
 // any analysis in this call saw a pluck. out may be NULL.
 int pitch_process(PitchDetector *d, const int16_t *samples, size_t n, PitchResult *out);
+
+// Call before the first samples after a gap in the audio, e.g. when the watch's
+// own vibration was left out. Forgets the old audio and gives no reading until
+// the analysis sees only new audio (the third hop). The level is then compared
+// with the one before the gap: a ringing string only fades, so a clear rise
+// means a pluck during the gap and is reported as an onset.
+void pitch_resume(PitchDetector *d);
 
 // Median of 1 <= n <= PITCH_SMOOTH values.
 float pitch_median(const float *v, int n);
