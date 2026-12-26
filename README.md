@@ -3,10 +3,18 @@
 A microphone tuner for 5-string banjo on Pebble watches, made first for the
 round Pebble Round 2. *Agordilo* is Esperanto for "tuner".
 
-**Status:** first prototype. It listens, finds the nearest string of open G
-tuning (gDGBD), and shows its offset in cents and the measured frequency.
-It also says by vibration which way to turn the peg. Other tunings, a by-ear
+**Status:** first prototype. It listens, finds the nearest string of the
+chosen tuning, and shows its offset in cents and the measured frequency.
+It also says by vibration which way to turn the peg. More tunings, a by-ear
 mode and an adjustable A4 reference are planned.
+
+## Tunings
+
+Open G (gDGBD), sawmill (gDGCD) and double C (gCGCD). **Down** opens them, one
+card for each, showing which strings to retune from the tuning in use. **Up**
+and **Down**, or a swipe on the watches with a touchscreen, turn the cards;
+**Select** takes the one shown and **Back** changes nothing. The watch remembers
+the choice.
 
 ## Tuning by feel
 
@@ -18,7 +26,9 @@ mode and an adjustable A4 reference are planned.
 
 The direction is repeated while the string rings; "in tune" comes once per
 pluck. More than 80 cents off, the watch stays still, because it cannot be sure
-which string is meant: look at the screen. **Up** turns the vibrations off and
+which string is meant: look at the screen. Only a string that is tuned
+differently in another tuning gets a direction from farther away, so that you
+can also change tunings by feel. **Up** turns the vibrations off and
 on, and the watch remembers the setting. Notifications vibrate too; the watch's
 Quiet Time holds them back but lets the tuner's own vibrations through, so the
 start screen suggests it while it is off.

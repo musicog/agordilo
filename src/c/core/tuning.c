@@ -3,9 +3,9 @@
 #include <stddef.h>
 
 const Tuning g_tunings[] = {
-  { "Open G",          "gDGBD", 5, { 67, 50, 55, 59, 62 } },
-  { "Sawmill (G modal)", "gDGCD", 5, { 67, 50, 55, 60, 62 } },
-  { "Double C",        "gCGCD", 5, { 67, 48, 55, 60, 62 } },
+  { "Open G",   "gDGBD", 5, { 67, 50, 55, 59, 62 } },
+  { "Sawmill",  "gDGCD", 5, { 67, 50, 55, 60, 62 } },
+  { "Double C", "gCGCD", 5, { 67, 48, 55, 60, 62 } },
 };
 const int g_num_tunings = (int)(sizeof(g_tunings) / sizeof(g_tunings[0]));
 
@@ -66,6 +66,18 @@ int tuning_nearest_string(const Tuning *t, float hz, float a4_hz, float *cents_o
     *cents_out = best_cents;
   }
   return best;
+}
+
+int tuning_farthest(const Tuning *t, int string, bool above) {
+  int most = 0;
+  for (int i = 0; i < g_num_tunings; i++) {
+    const Tuning *u = &g_tunings[i];
+    if (u->num_strings != t->num_strings) continue;
+    const int up = u->midi[string] - t->midi[string];
+    const int d = above ? up : -up;
+    if (d > most) most = d;
+  }
+  return most;
 }
 
 void tuning_note_name(int midi, char *buf) {

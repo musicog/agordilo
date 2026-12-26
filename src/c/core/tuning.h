@@ -2,6 +2,7 @@
 // Portable C99: no Pebble headers, no libm.
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define TUNING_MAX_STRINGS 5
@@ -30,6 +31,10 @@ float tuning_cents(float hz, float ref_hz);
 // Index of the string whose target pitch is nearest to hz (in cents),
 // and the offset from it in cents (positive = sharp). -1 if hz <= 0.
 int tuning_nearest_string(const Tuning *t, float hz, float a4_hz, float *cents_out);
+
+// How many semitones above (or below) its target in this tuning the string is
+// tuned in any other one: the farthest it can be when the player changes tuning.
+int tuning_farthest(const Tuning *t, int string, bool above);
 
 // Writes e.g. "G4" or "C#3" into buf (at least 5 bytes).
 void tuning_note_name(int midi, char *buf);

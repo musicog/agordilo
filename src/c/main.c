@@ -2,8 +2,9 @@
 //
 // Listens on the watch microphone, shows the nearest string of the tuning,
 // its offset in cents and the measured frequency, and says by vibration which
-// way to turn the peg. The pitch detector, the rules for the vibrations and the
-// tuning tables live in src/c/core (portable C, tested on the host).
+// way to turn the peg. Down opens the tunings, one card for each. The pitch
+// detector, the rules for the vibrations and the tuning tables live in src/c/core
+// (portable C, tested on the host).
 #include <pebble.h>
 
 #include "core/hint.h"
@@ -20,7 +21,9 @@
 #define FOCUS_REST_MS 1000  // no buzz this soon after a notification: its own would confuse
 #define NOTICE_MS 1500      // how long "buzz on" or "buzz off" stays after pressing Up
 
-#define PERSIST_BUZZ 1  // storage key; absent means on
+// Storage keys.
+#define PERSIST_BUZZ 1    // bool; absent means on
+#define PERSIST_TUNING 2  // the notes of the strings, as in Tuning.midi; absent means the first tuning
 
 typedef enum {
   ST_LISTENING,  // microphone on, no current reading
@@ -32,6 +35,8 @@ typedef enum {
 
 static Window *s_window;
 static Layer *s_canvas;
+static Window *s_cards_window;
+static Layer *s_cards;
 
 static PitchDetector s_det;
 static SteadyPitch s_steady;
@@ -41,7 +46,9 @@ static AppTimer *s_notice;    // running while the notice is on screen
 static State s_state;
 static MicCaptureStartResult s_error;
 static bool s_resume_on_focus;
-static int s_tuning;
+static int s_tuning;  // set it with set_tuning
+static int s_card;    // the tuning on the card shown
+static bool s_choosing;  // the cards are open, and the tuner is not listening
 static float s_a4 = TUNING_DEFAULT_A4_HZ;
 
 static int s_since_valid;  // analyses since the last reading
@@ -99,7 +106,7 @@ static void on_reading(float hz) {
   s_string = idx;
   s_cents = c;
   s_hz10 = hz10;
-  const Hint hint = s_buzz ? hint_next(&s_hint, idx, cents) : HINT_NONE;
+  const Hint hint = s_buzz ? hint_next(&s_hint, t, idx, cents) : HINT_NONE;
   if (hint != HINT_NONE) {
     buzz(hint);
     static const char *const names[HINT_KINDS] = { "-", "higher", "lower", "in tune" };
@@ -283,6 +290,31 @@ static void did_focus(bool in_focus) {
   }
 }
 
+// --- tuning -----------------------------------------------------------------
+
+// Changes the tuning, whoever asks for it, also while listening: the reading on
+// screen and what the vibrations said were about the old one.
+static void set_tuning(int index) {
+  if (index == s_tuning) return;
+  s_tuning = index;
+  const Tuning *t = &g_tunings[index];
+  persist_write_data(PERSIST_TUNING, t->midi, t->num_strings);
+  APP_LOG(APP_LOG_LEVEL_INFO, "tuning: %s", t->spelling);
+  stop_buzz();
+  hint_forget(&s_hint);
+  steady_init(&s_steady);
+  if (s_state == ST_READING) set_state(ST_LISTENING);
+  layer_mark_dirty(s_canvas);
+}
+
+static void load_tuning(void) {
+  uint8_t midi[TUNING_MAX_STRINGS];
+  const int n = persist_read_data(PERSIST_TUNING, midi, sizeof(midi));
+  for (int i = 0; i < g_num_tunings; i++) {
+    if (n == g_tunings[i].num_strings && memcmp(midi, g_tunings[i].midi, n) == 0) s_tuning = i;
+  }
+}
+
 // --- drawing ----------------------------------------------------------------
 
 // The top line of every screen: the tuning, or for a moment the answer to Up.
@@ -301,10 +333,10 @@ static void text_line(GContext *ctx, const char *text, const char *font_key, GCo
   *y += h;
 }
 
-static void string_label(const Tuning *t, int idx, char *buf, size_t len) {
+static const char *string_ordinal(const Tuning *t, int idx) {
   static const char *const ordinals[] = { "1st", "2nd", "3rd", "4th", "5th" };
   const int number = idx == 0 ? t->num_strings : t->num_strings - idx;
-  snprintf(buf, len, "%s string", ordinals[number - 1]);
+  return ordinals[number - 1];
 }
 
 static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
@@ -312,7 +344,7 @@ static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
   tuning_note_name(t->midi[s_string], note);
   // Banjo players write the short 5th string in lower case: gDGBD.
   if (t->spelling[s_string] >= 'a' && note[0] >= 'A' && note[0] <= 'G') note[0] += 'a' - 'A';
-  string_label(t, s_string, label, sizeof(label));
+  snprintf(label, sizeof(label), "%s string", string_ordinal(t, s_string));
   const int mag = s_cents < 0 ? -s_cents : s_cents;
   const bool in_tune = mag <= IN_TUNE_CENTS;
   if (in_tune) {
@@ -390,6 +422,134 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   }
 }
 
+// --- cards --------------------------------------------------------------------
+// One card for each tuning, over the tuner, which does not listen meanwhile. Up and
+// Down or a swipe turn them, Select takes the one shown, Back leaves all as it was.
+
+// "2nd string up", or "4th down, 2nd up": the way from one tuning to another.
+static void describe_change(const Tuning *from, const Tuning *to, char *buf, size_t len) {
+  int changes = 0;
+  for (int i = 0; i < to->num_strings; i++) changes += to->midi[i] != from->midi[i];
+  size_t n = 0;
+  buf[0] = '\0';
+  for (int i = 0; i < to->num_strings && n < len; i++) {
+    if (to->midi[i] == from->midi[i]) continue;
+    n += snprintf(buf + n, len - n, "%s%s%s %s", n ? ", " : "", string_ordinal(to, i),
+                  changes == 1 ? " string" : "", to->midi[i] > from->midi[i] ? "up" : "down");
+  }
+}
+
+static void cards_update(Layer *layer, GContext *ctx) {
+  const GRect b = layer_get_bounds(layer);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+  const Tuning *now = &g_tunings[s_tuning];
+  const Tuning *t = &g_tunings[s_card];
+  const bool big = b.size.w >= 200;
+  const int name_h = big ? 44 : 34, notes_h = big ? 40 : 32, change_h = big ? 40 : 28, foot_h = big ? 38 : 28;
+  int y = b.origin.y + (b.size.h - name_h - notes_h - change_h - foot_h - 8) / 2;
+
+  text_line(ctx, t->name, FONT_KEY_GOTHIC_28_BOLD, GColorWhite, b, 0, &y, name_h);
+
+  const int inset = PBL_IF_ROUND_ELSE(30, big ? 10 : 7);
+  const int step = (b.size.w - 2 * inset) / t->num_strings;
+  for (int i = 0; i < t->num_strings; i++) {
+    const char note[2] = { t->spelling[i], '\0' };
+    graphics_context_set_text_color(ctx, t->midi[i] == now->midi[i] ? GColorWhite : COLOR_OFF);
+    graphics_draw_text(ctx, note, fonts_get_system_font(big ? FONT_KEY_BITHAM_30_BLACK : FONT_KEY_GOTHIC_28_BOLD),
+                       GRect(b.origin.x + inset + i * step, y, step, notes_h),
+                       GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
+  }
+  y += notes_h;
+
+  char change[48];
+  describe_change(now, t, change, sizeof(change));
+  const bool in_use = s_card == s_tuning;
+  text_line(ctx, in_use ? "in use" : change, big ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18,
+            in_use ? COLOR_ON : COLOR_OFF, b, 0, &y, change_h);
+  text_line(ctx, in_use ? "Select to keep" : "Select to use", FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, foot_h);
+
+  const int gap = big ? 16 : 12;
+  for (int i = 0; i < g_num_tunings; i++) {
+    const GPoint c = GPoint(b.origin.x + b.size.w / 2 + (2 * i - g_num_tunings + 1) * gap / 2, y + 4);
+    if (i == s_card) {
+      graphics_context_set_fill_color(ctx, GColorWhite);
+      graphics_fill_circle(ctx, c, big ? 5 : 4);
+    } else {
+      graphics_context_set_stroke_color(ctx, COLOR_DIM);
+      graphics_draw_circle(ctx, c, big ? 4 : 3);
+    }
+  }
+}
+
+static void turn_card(int by) {
+  s_card = (s_card + by + g_num_tunings) % g_num_tunings;
+  layer_mark_dirty(s_cards);
+}
+
+static void cards_up(ClickRecognizerRef recognizer, void *context) {
+  turn_card(-1);
+}
+
+static void cards_down(ClickRecognizerRef recognizer, void *context) {
+  turn_card(1);
+}
+
+static void cards_select(ClickRecognizerRef recognizer, void *context) {
+  set_tuning(s_card);
+  window_stack_pop(true);
+}
+
+static void cards_click_config(void *context) {
+  window_single_click_subscribe(BUTTON_ID_UP, cards_up);
+  window_single_click_subscribe(BUTTON_ID_DOWN, cards_down);
+  window_single_click_subscribe(BUTTON_ID_SELECT, cards_select);
+}
+
+#ifdef PBL_TOUCH
+// A swipe to the left or up brings the next card, to the right or down the previous.
+// Read from the raw touches: in the emulator (SDK 4.44) the SDK's swipe recognizer
+// reported nothing.
+static void cards_touch(const TouchEvent *event, void *context) {
+  static GPoint from, to;
+  const GPoint p = GPoint(event->x, event->y);
+  if (event->type == TouchEvent_Touchdown) from = to = p;
+  if (event->type == TouchEvent_PositionUpdate) to = p;
+  if (event->type != TouchEvent_Liftoff || event->non_navigational) return;
+  const int dx = to.x - from.x, dy = to.y - from.y;
+  const int along = abs(dx) > abs(dy) ? dx : dy;
+  if (abs(along) >= PBL_DISPLAY_WIDTH / 6) turn_card(along < 0 ? 1 : -1);
+}
+#endif
+
+static void cards_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  s_cards = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_cards, cards_update);
+  layer_add_child(root, s_cards);
+#ifdef PBL_TOUCH
+  window_set_touch_bridge_disabled(window, true);  // or the system may press buttons for swipes
+  touch_service_subscribe(cards_touch, NULL);
+#endif
+}
+
+static void cards_unload(Window *window) {
+#ifdef PBL_TOUCH
+  touch_service_unsubscribe();
+#endif
+  layer_destroy(s_cards);
+  s_cards = NULL;
+}
+
+static void open_cards(void) {
+  stop_buzz();
+  s_resume_on_focus = false;
+  stop_listening(ST_PAUSED);
+  s_card = s_tuning;
+  s_choosing = true;
+  window_stack_push(s_cards_window, true);
+}
+
 // --- app --------------------------------------------------------------------
 
 static void select_click(ClickRecognizerRef recognizer, void *context) {
@@ -413,9 +573,14 @@ static void up_click(ClickRecognizerRef recognizer, void *context) {
   layer_mark_dirty(s_canvas);
 }
 
+static void down_click(ClickRecognizerRef recognizer, void *context) {
+  open_cards();
+}
+
 static void click_config(void *context) {
   window_single_click_subscribe(BUTTON_ID_UP, up_click);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
+  window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
 }
 
 static void unobstructed_change(AnimationProgress progress, void *context) {
@@ -431,6 +596,13 @@ static void window_load(Window *window) {
                                       NULL);
 }
 
+// Back from the cards: listen again.
+static void window_appear(Window *window) {
+  if (!s_choosing) return;
+  s_choosing = false;
+  start_listening();
+}
+
 static void window_unload(Window *window) {
   unobstructed_area_service_unsubscribe();
   layer_destroy(s_canvas);
@@ -438,10 +610,16 @@ static void window_unload(Window *window) {
 
 static void init(void) {
   if (persist_exists(PERSIST_BUZZ)) s_buzz = persist_read_bool(PERSIST_BUZZ);
+  load_tuning();
   s_window = window_create();
   window_set_background_color(s_window, GColorBlack);
   window_set_click_config_provider(s_window, click_config);
-  window_set_window_handlers(s_window, (WindowHandlers){ .load = window_load, .unload = window_unload });
+  window_set_window_handlers(s_window, (WindowHandlers){
+    .load = window_load, .appear = window_appear, .unload = window_unload });
+  s_cards_window = window_create();
+  window_set_background_color(s_cards_window, GColorBlack);
+  window_set_click_config_provider(s_cards_window, cards_click_config);
+  window_set_window_handlers(s_cards_window, (WindowHandlers){ .load = cards_load, .unload = cards_unload });
   window_stack_push(s_window, true);
   app_focus_service_subscribe_handlers((AppFocusHandlers){ .did_focus = did_focus });
   start_listening();
@@ -451,6 +629,7 @@ static void deinit(void) {
   stop_buzz();
   mic_capture_stop();
   app_focus_service_unsubscribe();
+  window_destroy(s_cards_window);
   window_destroy(s_window);
 }
 

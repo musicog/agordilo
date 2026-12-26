@@ -47,7 +47,18 @@ void hint_cancel(HintState *h) {
   if (h->deaf > tail) h->deaf = tail;
 }
 
-static Hint decide(HintState *h, int string, float cents) {
+void hint_forget(HintState *h) {
+  h->told = false;
+  h->string = -1;
+}
+
+int hint_limit(const Tuning *t, int string, bool sharp) {
+  const int semitones = tuning_farthest(t, string, sharp);
+  const int move = semitones > 0 ? 100 * semitones + HINT_MOVE_CENTS : 0;
+  return move > HINT_MAX_CENTS ? move : HINT_MAX_CENTS;
+}
+
+static Hint decide(HintState *h, const Tuning *t, int string, float cents) {
   if (string != h->string) {
     h->told = false;
     h->string = string;
@@ -56,13 +67,13 @@ static Hint decide(HintState *h, int string, float cents) {
   if (h->told && off <= HINT_LEAVE_CENTS) return HINT_NONE;
   h->told = off <= HINT_IN_TUNE_CENTS;
   if (h->told) return HINT_IN_TUNE;
-  if (off > HINT_MAX_CENTS) return HINT_NONE;
+  if (off > (float)hint_limit(t, string, cents > 0.0f)) return HINT_NONE;
   return cents < 0.0f ? HINT_HIGHER : HINT_LOWER;
 }
 
-Hint hint_next(HintState *h, int string, float cents) {
+Hint hint_next(HintState *h, const Tuning *t, int string, float cents) {
   if (h->rest > 0) return HINT_NONE;
-  const Hint hint = decide(h, string, cents);
+  const Hint hint = decide(h, t, string, cents);
   if (hint == HINT_NONE) return hint;
   const HintPattern *p = &g_hint_patterns[hint];
   int ms = 0;
