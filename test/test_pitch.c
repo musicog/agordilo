@@ -269,13 +269,13 @@ static void test_filter_saturates(void) {
   // The input that drives the filter hardest: full scale, with the signs of its
   // taps (zero taps get zero). Its output would reach 1.44 times full scale and
   // must clip there, not wrap round to the opposite sign.
-  int8_t sign[PITCH_DECIM_TAPS] = { 0 };
-  const int mid = PITCH_DECIM_TAPS / 2;
+  int8_t sign[HALFBAND_TAPS] = { 0 };
+  const int mid = HALFBAND_TAPS / 2;
   sign[mid] = 1;
   for (int off = 1; off <= mid; off += 2) sign[mid - off] = sign[mid + off] = (off / 2) % 2 ? -1 : 1;
   for (int flip = 0; flip < 2; flip++) {
-    int16_t sig[PITCH_DECIM_TAPS];
-    for (int i = 0; i < PITCH_DECIM_TAPS; i++) {
+    int16_t sig[HALFBAND_TAPS];
+    for (int i = 0; i < HALFBAND_TAPS; i++) {
       const int s = flip ? -sign[i] : sign[i];
       sig[i] = (int16_t)(s > 0 ? 32767 : (s < 0 ? -32768 : 0));
     }
@@ -283,7 +283,7 @@ static void test_filter_saturates(void) {
     pitch_default_config(&cfg);
     PitchDetector d;
     pitch_init(&d, &cfg);
-    pitch_process(&d, sig, PITCH_DECIM_TAPS, NULL);
+    pitch_process(&d, sig, HALFBAND_TAPS, NULL);
     const int y = d.f16[d.fill - 1];
     CHECK(y == (flip ? -32768 : 32767), "worst-case input gives %d", y);
   }

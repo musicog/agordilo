@@ -21,6 +21,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "halfband.h"
+
 #define PITCH_INPUT_RATE 16000
 #define PITCH_RATE 8000                     // coarse search rate (2:1 decimation)
 #define PITCH_HOP 160                       // 8 kHz samples per analysis (20 ms)
@@ -28,7 +30,6 @@
 #define PITCH_TAU_MAX 120                   // longest lag at 8 kHz: 66.7 Hz
 #define PITCH_FLOOR_HZ 71.0f                // lowest min_hz: PITCH_TAU_MAX less a 6% search margin
 #define PITCH_SPAN (PITCH_WINDOW + PITCH_TAU_MAX + 2)
-#define PITCH_DECIM_TAPS 27
 #define PITCH_SMOOTH 5                      // readings in the median (100 ms)
 #define PITCH_SETTLE_HOPS 2                 // hops after a gap whose analysis would span it
 
@@ -56,9 +57,7 @@ typedef struct {
 typedef struct {
   PitchConfig cfg;
   int tau_min, tau_max;
-  // filter history: each sample is stored twice so a contiguous window always exists
-  int16_t hist[2 * PITCH_DECIM_TAPS];
-  int hist_pos;
+  HalfBand lowpass;
   // filtered 16 kHz signal in input units, newest last; the 8 kHz signal is
   // every second sample
   int16_t f16[2 * (PITCH_SPAN + PITCH_HOP)];

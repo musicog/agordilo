@@ -9,6 +9,7 @@ void test_tuning(void);
 void test_pitch(void);
 void test_steady(void);
 void test_hint(void);
+void test_strum(void);
 
 int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
@@ -18,6 +19,7 @@ int main(int argc, char **argv) {
   test_pitch();
   test_steady();
   test_hint();
+  test_strum();
   printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

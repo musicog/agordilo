@@ -2,14 +2,16 @@
 //
 // Listens on the watch microphone, shows the nearest string of the tuning,
 // its offset in cents and the measured frequency, and says by vibration which
-// way to turn the peg. Down opens the tunings, one card for each. The pitch
-// detector, the rules for the vibrations and the tuning tables live in src/c/core
-// (portable C, tested on the host).
+// way to turn the peg. Down opens the tunings, one card for each; there, a strum of
+// all open strings chooses too. The pitch detector, the strum recogniser, the rules
+// for the vibrations and the tuning tables live in src/c/core (portable C, tested on
+// the host).
 #include <pebble.h>
 
 #include "core/hint.h"
 #include "core/pitch.h"
 #include "core/steady.h"
+#include "core/strum.h"
 #include "core/tuning.h"
 
 #define FRAME_MS 20         // one detector analysis per microphone frame
@@ -20,6 +22,7 @@
 #define IN_TUNE_CENTS 3
 #define FOCUS_REST_MS 1000  // no buzz this soon after a notification: its own would confuse
 #define NOTICE_MS 1500      // how long "buzz on" or "buzz off" stays after pressing Up
+#define HEARD_MS 2000       // how long a recognised strum can be undone before the tuner takes over
 
 // Storage keys.
 #define PERSIST_BUZZ 1    // bool; absent means on
@@ -48,7 +51,17 @@ static MicCaptureStartResult s_error;
 static bool s_resume_on_focus;
 static int s_tuning;  // set it with set_tuning
 static int s_card;    // the tuning on the card shown
-static bool s_choosing;  // the cards are open, and the tuner is not listening
+static bool s_choosing;  // the cards are open, and the microphone is for strums
+
+typedef enum {
+  CARD_CHOOSING,
+  CARD_HEARD,   // a strum was recognised, and the card shown is its tuning
+  CARD_UNSURE,  // a strum was not recognised
+} CardState;
+
+static CardState s_card_state;
+static AppTimer *s_heard;       // running while in CARD_HEARD
+static StrumListener *s_strum;  // while the cards are open; NULL if there is no memory for it
 static float s_a4 = TUNING_DEFAULT_A4_HZ;
 
 static int s_since_valid;  // analyses since the last reading
@@ -68,6 +81,7 @@ static bool s_dimmed; // held from a while ago, not live
 static void set_state(State st) {
   s_state = st;
   layer_mark_dirty(s_canvas);
+  if (s_cards) layer_mark_dirty(s_cards);
 }
 
 // --- microphone -------------------------------------------------------------
@@ -244,7 +258,13 @@ static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult
   return analyses;
 }
 
+static void hear_strum(const int16_t *samples, size_t sample_count);
+
 static void mic_data(const int16_t *samples, size_t sample_count, void *context) {
+  if (s_choosing) {
+    hear_strum(samples, sample_count);
+    return;
+  }
   const int64_t t0 = now_ms();
   PitchResult r;
   const int analyses = handle_frame(samples, sample_count, &r);
@@ -263,22 +283,39 @@ static void mic_stopped(MicCaptureStopReason reason, void *context) {
   }
 }
 
-static void start_listening(void) {
+// Start afresh, for the tuner or for strums, whichever is on screen.
+static void forget_sound(void) {
   PitchConfig cfg;
   pitch_default_config(&cfg);
   pitch_init(&s_det, &cfg);
   steady_init(&s_steady);
   hint_init(&s_hint);
+  if (s_strum) strum_init(s_strum, g_tunings, g_num_tunings, s_a4);
   s_since_valid = s_idle = s_since_draw = 0;
-  s_resume_on_focus = false;
   probe_reset(now_ms());
   est_reset();
+}
+
+static void start_listening(void) {
+  forget_sound();
+  s_resume_on_focus = false;
   const MicCaptureHandlers handlers = { .data = mic_data, .stopped = mic_stopped };
   s_error = mic_capture_start(handlers, NULL);
   if (s_error == MicCaptureStartOk) {
     set_state(ST_LISTENING);
   } else {
     set_state(s_error == MicCaptureStartErrPermissionDenied ? ST_MIC_OFF : ST_MIC_ERROR);
+  }
+}
+
+// The tuner and the cards take turns with the microphone. It stays on between them:
+// started again right after a stop, it may still be busy.
+static void listen_afresh(void) {
+  if (s_state == ST_LISTENING || s_state == ST_READING) {
+    forget_sound();
+    set_state(ST_LISTENING);
+  } else {
+    start_listening();
   }
 }
 
@@ -423,8 +460,9 @@ static void canvas_update(Layer *layer, GContext *ctx) {
 }
 
 // --- cards --------------------------------------------------------------------
-// One card for each tuning, over the tuner, which does not listen meanwhile. Up and
-// Down or a swipe turn them, Select takes the one shown, Back leaves all as it was.
+// One card for each tuning, over the tuner. Up and Down or a swipe turn them, Select
+// takes the one shown, Back leaves all as it was. A strum of all open strings turns to
+// the tuning it is in, and takes it unless a button or a swipe comes first.
 
 // "2nd string up", or "4th down, 2nd up": the way from one tuning to another.
 static void describe_change(const Tuning *from, const Tuning *to, char *buf, size_t len) {
@@ -440,11 +478,12 @@ static void describe_change(const Tuning *from, const Tuning *to, char *buf, siz
 }
 
 static void cards_update(Layer *layer, GContext *ctx) {
-  const GRect b = layer_get_bounds(layer);
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, b, 0, GCornerNone);
-  const Tuning *now = &g_tunings[s_tuning];
+  graphics_fill_rect(ctx, layer_get_bounds(layer), 0, GCornerNone);
+  const GRect b = layer_get_unobstructed_bounds(layer);  // less the microphone indicator
   const Tuning *t = &g_tunings[s_card];
+  // Whatever the tuning in use, a banjo just heard in this one needs no retuning.
+  const Tuning *now = s_card_state == CARD_HEARD ? t : &g_tunings[s_tuning];
   const bool big = b.size.w >= 200;
   const int name_h = big ? 44 : 34, notes_h = big ? 40 : 32, change_h = big ? 40 : 28, foot_h = big ? 38 : 28;
   int y = b.origin.y + (b.size.h - name_h - notes_h - change_h - foot_h - 8) / 2;
@@ -465,9 +504,19 @@ static void cards_update(Layer *layer, GContext *ctx) {
   char change[48];
   describe_change(now, t, change, sizeof(change));
   const bool in_use = s_card == s_tuning;
-  text_line(ctx, in_use ? "in use" : change, big ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18,
-            in_use ? COLOR_ON : COLOR_OFF, b, 0, &y, change_h);
-  text_line(ctx, in_use ? "Select to keep" : "Select to use", FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, foot_h);
+  const char *say = in_use ? "in use" : change;
+  const char *foot = in_use ? "Select to keep" : "Select to use";
+  if (s_strum && s_state == ST_LISTENING) foot = "Select, or strum";
+  if (s_card_state == CARD_HEARD) {
+    say = "heard in your strum";
+    foot = "Back to undo";
+  } else if (s_card_state == CARD_UNSURE) {
+    say = "not sure, strum again";
+  }
+  const bool good = s_card_state == CARD_HEARD || (s_card_state == CARD_CHOOSING && in_use);
+  text_line(ctx, say, big ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18, good ? COLOR_ON : COLOR_OFF, b, 0, &y,
+            change_h);
+  text_line(ctx, foot, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, foot_h);
 
   const int gap = big ? 16 : 12;
   for (int i = 0; i < g_num_tunings; i++) {
@@ -482,9 +531,83 @@ static void cards_update(Layer *layer, GContext *ctx) {
   }
 }
 
+static void set_card_state(CardState st) {
+  if (s_heard) app_timer_cancel(s_heard);
+  s_heard = NULL;
+  s_card_state = st;
+  if (s_cards) layer_mark_dirty(s_cards);
+}
+
 static void turn_card(int by) {
   s_card = (s_card + by + g_num_tunings) % g_num_tunings;
-  layer_mark_dirty(s_cards);
+  set_card_state(CARD_CHOOSING);
+}
+
+static void take_card(void) {
+  set_tuning(s_card);
+  window_stack_remove(s_cards_window, true);
+}
+
+static void heard_over(void *context) {
+  s_heard = NULL;
+  take_card();
+}
+
+// The banjo is in this tuning, going by a strum: make it the one to tune to.
+static void on_strum(int tuning) {
+  s_card = tuning;
+  set_card_state(CARD_HEARD);
+  s_heard = app_timer_register(HEARD_MS, heard_over, NULL);
+}
+
+// For judging a strum again on the computer, with other rules: its peaks, 25 to a line,
+//   peaks <25 x 3 characters>
+// each an 18-bit group in base64 as above: cents above MIDI note 45 in steps of 1.25
+// (12 bits), weight in 1/63 (6 bits). Before them, how clearly each string of the best
+// tuning is there, in percent, 5th string first.
+#define PROBE_STRUMS 0  // 1 to log them
+#define PEAKS_PER_LINE 25
+
+static void log_strum(const StrumListener *s, int tuning) {
+  if (tuning < 0) return;
+  const float *f = s->fits[tuning].there;
+  APP_LOG(APP_LOG_LEVEL_INFO, "strings: %d %d %d %d %d", (int)(100 * f[0]), (int)(100 * f[1]),
+          (int)(100 * f[2]), (int)(100 * f[3]), (int)(100 * f[4]));
+  char line[3 * PEAKS_PER_LINE + 1];
+  int n = 0;
+  for (int i = 0; i < s->num_peaks; i++) {
+    const uint32_t cents = (uint32_t)((s->peaks[i].cents - 4500.0f) * 0.8f + 0.5f);
+    const uint32_t weight = (uint32_t)(s->peaks[i].weight * 63.0f + 0.5f);
+    if (weight > 0) est_put18(line + 3 * n++, cents << 6 | weight);
+    if (n == PEAKS_PER_LINE || (n > 0 && i == s->num_peaks - 1)) {
+      line[3 * n] = '\0';
+      APP_LOG(APP_LOG_LEVEL_INFO, "peaks %s", line);
+      n = 0;
+    }
+  }
+}
+
+static void hear_strum(const int16_t *samples, size_t sample_count) {
+  s_idle++;
+  if (s_idle >= IDLE_FRAMES) {
+    stop_listening(ST_PAUSED);
+    return;
+  }
+  if (!s_strum || s_card_state == CARD_HEARD) return;
+  StrumResult r;
+  bool judged;
+  const int64_t t0 = now_ms();
+  const StrumVerdict v = strum_process(s_strum, samples, sample_count, &r, &judged);
+  if (!judged) return;
+  static const char *const names[] = { "nothing", "not sure", "found" };
+  APP_LOG(APP_LOG_LEVEL_INFO, "strum: %s, %s, explained %d%%, lead %d%%, weakest %d%%, took %d ms", names[v],
+          r.best < 0 ? "-" : g_tunings[r.best].spelling, (int)(100 * r.explained), (int)(100 * r.margin),
+          (int)(100 * r.weakest), (int)(now_ms() - t0));
+  if (PROBE_STRUMS) log_strum(s_strum, r.best);
+  if (v == STRUM_NOTHING) return;
+  s_idle = 0;
+  if (v == STRUM_FOUND) on_strum(r.best);
+  else set_card_state(CARD_UNSURE);
 }
 
 static void cards_up(ClickRecognizerRef recognizer, void *context) {
@@ -496,14 +619,25 @@ static void cards_down(ClickRecognizerRef recognizer, void *context) {
 }
 
 static void cards_select(ClickRecognizerRef recognizer, void *context) {
-  set_tuning(s_card);
-  window_stack_pop(true);
+  take_card();
+}
+
+// Undoes a recognised strum, or leaves.
+static void cards_back(ClickRecognizerRef recognizer, void *context) {
+  if (s_card_state != CARD_HEARD) {
+    window_stack_pop(true);
+    return;
+  }
+  s_card = s_tuning;
+  set_card_state(CARD_CHOOSING);
+  if (s_strum) strum_init(s_strum, g_tunings, g_num_tunings, s_a4);
 }
 
 static void cards_click_config(void *context) {
   window_single_click_subscribe(BUTTON_ID_UP, cards_up);
   window_single_click_subscribe(BUTTON_ID_DOWN, cards_down);
   window_single_click_subscribe(BUTTON_ID_SELECT, cards_select);
+  window_single_click_subscribe(BUTTON_ID_BACK, cards_back);
 }
 
 #ifdef PBL_TOUCH
@@ -527,6 +661,7 @@ static void cards_load(Window *window) {
   s_cards = layer_create(layer_get_bounds(root));
   layer_set_update_proc(s_cards, cards_update);
   layer_add_child(root, s_cards);
+  s_strum = malloc(sizeof(StrumListener));
 #ifdef PBL_TOUCH
   window_set_touch_bridge_disabled(window, true);  // or the system may press buttons for swipes
   touch_service_subscribe(cards_touch, NULL);
@@ -534,6 +669,9 @@ static void cards_load(Window *window) {
 }
 
 static void cards_unload(Window *window) {
+  set_card_state(CARD_CHOOSING);
+  free(s_strum);
+  s_strum = NULL;
 #ifdef PBL_TOUCH
   touch_service_unsubscribe();
 #endif
@@ -543,11 +681,10 @@ static void cards_unload(Window *window) {
 
 static void open_cards(void) {
   stop_buzz();
-  s_resume_on_focus = false;
-  stop_listening(ST_PAUSED);
   s_card = s_tuning;
   s_choosing = true;
   window_stack_push(s_cards_window, true);
+  listen_afresh();
 }
 
 // --- app --------------------------------------------------------------------
@@ -585,6 +722,7 @@ static void click_config(void *context) {
 
 static void unobstructed_change(AnimationProgress progress, void *context) {
   layer_mark_dirty(s_canvas);
+  if (s_cards) layer_mark_dirty(s_cards);
 }
 
 static void window_load(Window *window) {
@@ -600,7 +738,7 @@ static void window_load(Window *window) {
 static void window_appear(Window *window) {
   if (!s_choosing) return;
   s_choosing = false;
-  start_listening();
+  listen_afresh();
 }
 
 static void window_unload(Window *window) {

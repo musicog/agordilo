@@ -2,17 +2,6 @@
 
 #include <string.h>
 
-// Half-band low-pass: windowed sinc (Blackman), 27 taps, -0.15 dB at 3 kHz,
-// -6 dB at 4 kHz, below -35 dB from 5 kHz. Only the centre and odd taps are
-// non-zero; listed in Q15 for offsets 0, 1, 3, ... 13. test/test_pitch.c checks
-// the resulting pass- and stopband.
-//
-// The absolute values of all taps sum to 1.441, so a 32-bit accumulator cannot
-// overflow (at most 1.441 * 2^30), but the output can exceed int16: saturate.
-#define DECIM_MID 13
-static const int32_t k_decim_centre = 16384;
-static const int32_t k_decim_odd[7] = { 10244, -2953, 1314, -587, 233, -73, 13 };
-
 #define FLOOR_RISE 1.0116f   // per 20 ms hop: 0.05 dB
 #define SEARCH_MARGIN 1.06f  // search a semitone beyond the reported range
 #define FULL_SCALE_SQ 1073741824.0f  // 32768^2
@@ -61,26 +50,12 @@ void pitch_init(PitchDetector *d, const PitchConfig *cfg) {
 }
 
 void pitch_resume(PitchDetector *d) {
-  memset(d->hist, 0, sizeof(d->hist));
+  memset(&d->lowpass, 0, sizeof(d->lowpass));
   memset(d->f16, 0, sizeof(d->f16));
   d->fill = BUF_START;
   d->num_recent = 0;
   d->holdoff = 0;
   d->settling = PITCH_SETTLE_HOPS;  // prev_energy stays: the level before the gap
-}
-
-static int16_t lowpass(const PitchDetector *d) {
-  // Contiguous window of the last PITCH_DECIM_TAPS input samples, oldest first.
-  const int16_t *w = &d->hist[d->hist_pos + 1];
-  int32_t y = (1 << 14) + k_decim_centre * w[DECIM_MID];
-  for (int k = 0; k < 7; k++) {
-    const int off = 2 * k + 1;
-    y += k_decim_odd[k] * (w[DECIM_MID - off] + w[DECIM_MID + off]);
-  }
-  y >>= 15;  // arithmetic shift on every compiler we use
-  if (y > INT16_MAX) y = INT16_MAX;
-  if (y < INT16_MIN) y = INT16_MIN;
-  return (int16_t)y;
 }
 
 // Median of n <= PITCH_SMOOTH values (insertion sort on a copy).
@@ -256,10 +231,8 @@ int pitch_process(PitchDetector *d, const int16_t *samples, size_t n, PitchResul
   int analyses = 0;
   bool onset = false;
   for (size_t i = 0; i < n; i++) {
-    if (++d->hist_pos == PITCH_DECIM_TAPS) d->hist_pos = 0;
-    d->hist[d->hist_pos] = samples[i];
-    d->hist[d->hist_pos + PITCH_DECIM_TAPS] = samples[i];
-    d->f16[d->fill++] = lowpass(d);
+    halfband_push(&d->lowpass, samples[i]);
+    d->f16[d->fill++] = halfband_out(&d->lowpass);
     if (d->fill == BUF_CAP) {
       memmove(d->f16, d->f16 + 2 * PITCH_HOP, BUF_START * sizeof(d->f16[0]));
       d->fill = BUF_START;
