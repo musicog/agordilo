@@ -1,6 +1,7 @@
 #include "tuning.h"
 
 #include <stddef.h>
+#include <string.h>
 
 const Tuning g_tunings[] = {
   { "Open G",   "gDGBD", 5, { 67, 50, 55, 59, 62 } },
@@ -68,16 +69,21 @@ int tuning_nearest_string(const Tuning *t, float hz, float a4_hz, float *cents_o
   return best;
 }
 
-int tuning_farthest(const Tuning *t, int string, bool above) {
-  int most = 0;
+int tuning_find(const uint8_t *midi, int num_strings) {
   for (int i = 0; i < g_num_tunings; i++) {
-    const Tuning *u = &g_tunings[i];
-    if (u->num_strings != t->num_strings) continue;
-    const int up = u->midi[string] - t->midi[string];
-    const int d = above ? up : -up;
-    if (d > most) most = d;
+    const Tuning *t = &g_tunings[i];
+    if (t->num_strings == num_strings && memcmp(t->midi, midi, (size_t)num_strings) == 0) return i;
   }
-  return most;
+  return -1;
+}
+
+void tuning_letter(const Tuning *t, int string, int midi, char *buf) {
+  char name[8];
+  tuning_note_name(midi, name);
+  int n = 0;
+  buf[n++] = t->spelling[string] >= 'a' ? (char)(name[0] + 'a' - 'A') : name[0];
+  if (name[1] == '#') buf[n++] = '#';
+  buf[n] = '\0';
 }
 
 void tuning_note_name(int midi, char *buf) {

@@ -3,16 +3,19 @@
 // Listens on the watch microphone, shows the nearest string of the tuning,
 // its offset in cents and the measured frequency, and says by vibration which
 // way to turn the peg. Down opens the tunings, one card for each; there, a strum of
-// all open strings chooses too. The pitch detector, the strum recogniser, the rules
-// for the vibrations and the tuning tables live in src/c/core (portable C, tested on
-// the host).
+// all open strings chooses too. Choosing another tuning starts a retune: all changes
+// stay on screen until every string has been checked. The pitch detector, the strum
+// recogniser, the way from tuning to tuning, the rules for the vibrations and the
+// tuning tables live in src/c/core (portable C, tested on the host).
 #include <pebble.h>
 
 #include "core/hint.h"
 #include "core/pitch.h"
+#include "core/retune.h"
 #include "core/steady.h"
 #include "core/strum.h"
 #include "core/tuning.h"
+#include "neck.h"
 
 #define FRAME_MS 20         // one detector analysis per microphone frame
 #define DIM_FRAMES 100      // dim the reading 2 s after the last valid one: no longer live
@@ -23,10 +26,12 @@
 #define FOCUS_REST_MS 1000  // no buzz this soon after a notification: its own would confuse
 #define NOTICE_MS 1500      // how long "buzz on" or "buzz off" stays after pressing Up
 #define HEARD_MS 2000       // how long a recognised strum can be undone before the tuner takes over
+#define LATE_MS 2000        // after that, Up and Down still turn the cards for this long
 
 // Storage keys.
 #define PERSIST_BUZZ 1    // bool; absent means on
 #define PERSIST_TUNING 2  // the notes of the strings, as in Tuning.midi; absent means the first tuning
+#define PERSIST_PLACE 3   // the note each string is at, while on the way to that tuning; absent if all are there
 
 typedef enum {
   ST_LISTENING,  // microphone on, no current reading
@@ -50,6 +55,7 @@ static State s_state;
 static MicCaptureStartResult s_error;
 static bool s_resume_on_focus;
 static int s_tuning;  // set it with set_tuning
+static Retune s_retune;  // where the strings are, on the way to it
 static int s_card;    // the tuning on the card shown
 static bool s_choosing;  // the cards are open, and the microphone is for strums
 
@@ -78,8 +84,19 @@ static bool s_dimmed; // held from a while ago, not live
 #define COLOR_OFF PBL_IF_COLOR_ELSE(GColorChromeYellow, GColorWhite)
 #define COLOR_ON PBL_IF_COLOR_ELSE(GColorGreen, GColorWhite)
 
+// Keeps the screen lit while strings are heard, and up to HOLD_FRAMES after: both hands
+// are on the banjo. Otherwise the system decides, as always (battery).
+static void light(bool on) {
+  static bool lit;
+  if (on == lit) return;
+  lit = on;
+  light_enable(on);
+}
+
 static void set_state(State st) {
   s_state = st;
+  if (retune_checked(&s_retune)) s_retune.active = false;
+  light(st == ST_READING);
   layer_mark_dirty(s_canvas);
   if (s_cards) layer_mark_dirty(s_cards);
 }
@@ -106,10 +123,42 @@ static void stop_buzz(void) {
   hint_cancel(&s_hint);
 }
 
+// Where the strings are is kept only while on the way: a notification or a slip of the
+// thumb may close the app before all have arrived.
+static void save_places(void) {
+  if (retune_arrived(&s_retune)) persist_delete(PERSIST_PLACE);
+  else persist_write_data(PERSIST_PLACE, s_retune.place, s_retune.to->num_strings);
+}
+
+// For finding out why the watch stayed still: a line for each pluck that got no buzz.
+#define PLUCK_FRAMES 100  // judge it after 2 s, or at the next pluck
+
+static struct {
+  int frames;    // left until it is judged, 0 for none
+  int valid;     // estimates with a pitch
+  int readings;  // steady ones among them
+  int buzzes;
+  int string, cents;  // the last reading
+  bool sure;
+} s_pluck;
+
+static void judge_pluck(void) {
+  if (s_pluck.frames > 0 && s_buzz && s_pluck.buzzes == 0) {
+    if (s_pluck.readings == 0) {
+      APP_LOG(APP_LOG_LEVEL_INFO, "still: no steady pitch, %d estimates", s_pluck.valid);
+    } else {
+      APP_LOG(APP_LOG_LEVEL_INFO, "still: %s, %d readings, string %d, %d cents",
+              s_pluck.sure ? "too short or resting" : "not sure which string", s_pluck.readings, s_pluck.string,
+              s_pluck.cents);
+    }
+  }
+  memset(&s_pluck, 0, sizeof(s_pluck));
+}
+
 static void on_reading(float hz) {
-  const Tuning *t = &g_tunings[s_tuning];
   float cents = 0.0f;
-  const int idx = tuning_nearest_string(t, hz, s_a4, &cents);
+  bool sure = false;
+  const int idx = retune_string(&s_retune, hz, s_a4, &cents, &sure);
   if (idx < 0) return;
   const int c = (int)(cents + (cents >= 0.0f ? 0.5f : -0.5f));
   const int hz10 = (int)(hz * 10.0f + 0.5f);
@@ -120,15 +169,27 @@ static void on_reading(float hz) {
   s_string = idx;
   s_cents = c;
   s_hz10 = hz10;
-  const Hint hint = s_buzz ? hint_next(&s_hint, t, idx, cents) : HINT_NONE;
+  const Hint hint = s_buzz ? hint_next(&s_hint, idx, cents, sure) : HINT_NONE;
   if (hint != HINT_NONE) {
     buzz(hint);
     static const char *const names[HINT_KINDS] = { "-", "higher", "lower", "far, higher", "far, lower", "in tune" };
     APP_LOG(APP_LOG_LEVEL_INFO, "buzz: %s, string %d, %d cents, %d.%d Hz", names[hint], idx, c,
             hz10 / 10, hz10 % 10);
   }
+  s_pluck.readings++;
+  s_pluck.buzzes += hint != HINT_NONE;
+  s_pluck.string = idx;
+  s_pluck.cents = c;
+  s_pluck.sure = sure;
+  const bool first = !s_retune.heard;
+  const bool progress = retune_reading(&s_retune, idx, cents);
+  if (progress || first) save_places();
+  if (progress) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "retune: string %d %s, %d cents%s", idx, s_retune.tuned[idx] ? "in tune" : "off again", c,
+            retune_checked(&s_retune) ? ", all checked" : retune_arrived(&s_retune) ? ", check" : "");
+  }
   // Nothing new is heard during a buzz: show the reading it stands for.
-  if (changed || hint != HINT_NONE || s_since_draw >= REDRAW_FRAMES) {
+  if (changed || progress || hint != HINT_NONE || s_since_draw >= REDRAW_FRAMES) {
     s_since_draw = 0;
     set_state(ST_READING);
   }
@@ -248,7 +309,15 @@ static int handle_frame(const int16_t *samples, size_t sample_count, PitchResult
   if (analyses == 0) return 0;
   *out = r;
   s_since_draw += analyses;
-  if (r.onset) hint_pluck(&s_hint);
+  if (r.onset) {
+    if (s_pluck.frames <= PLUCK_FRAMES - 5) judge_pluck();  // else still the same attack
+    s_pluck.frames = PLUCK_FRAMES;
+    hint_pluck(&s_hint);
+  } else if (s_pluck.frames > 0 && --s_pluck.frames == 0) {
+    s_pluck.frames = 1;
+    judge_pluck();
+  }
+  s_pluck.valid += r.valid;
   float hz;
   if (steady_add(&s_steady, &r, &hz)) {
     on_reading(hz);
@@ -329,14 +398,31 @@ static void did_focus(bool in_focus) {
 
 // --- tuning -----------------------------------------------------------------
 
+// The note each string is at now, as far as is known. A tuning chosen by hand and left
+// again before any string was heard counts as the one the banjo is in: that is how to
+// say so without a strum.
+static const uint8_t *places(void) {
+  return s_retune.active && s_retune.heard ? s_retune.place : g_tunings[s_tuning].midi;
+}
+
 // Changes the tuning, whoever asks for it, also while listening: the reading on
-// screen and what the vibrations said were about the old one.
-static void set_tuning(int index) {
-  if (index == s_tuning) return;
-  s_tuning = index;
+// screen and what the vibrations said were about the old one. If the banjo is not in
+// it yet, a retune begins from where the strings are.
+static void set_tuning(int index, bool is_in_it) {
   const Tuning *t = &g_tunings[index];
-  persist_write_data(PERSIST_TUNING, t->midi, t->num_strings);
-  APP_LOG(APP_LOG_LEVEL_INFO, "tuning: %s", t->spelling);
+  const bool same = index == s_tuning;
+  if (same && !is_in_it) return;
+  if (is_in_it) {
+    retune_init(&s_retune, t);
+  } else {
+    if (places() != s_retune.place) retune_init(&s_retune, &g_tunings[s_tuning]);
+    retune_begin(&s_retune, t);
+  }
+  s_tuning = index;
+  persist_delete(PERSIST_PLACE);
+  if (s_retune.active && s_retune.heard) save_places();
+  if (!same) persist_write_data(PERSIST_TUNING, t->midi, t->num_strings);
+  APP_LOG(APP_LOG_LEVEL_INFO, "tuning: %s%s", t->spelling, is_in_it ? ", there already" : "");
   stop_buzz();
   hint_forget(&s_hint);
   steady_init(&s_steady);
@@ -347,9 +433,11 @@ static void set_tuning(int index) {
 static void load_tuning(void) {
   uint8_t midi[TUNING_MAX_STRINGS];
   const int n = persist_read_data(PERSIST_TUNING, midi, sizeof(midi));
-  for (int i = 0; i < g_num_tunings; i++) {
-    if (n == g_tunings[i].num_strings && memcmp(midi, g_tunings[i].midi, n) == 0) s_tuning = i;
-  }
+  const int found = n > 0 ? tuning_find(midi, n) : -1;
+  if (found >= 0) s_tuning = found;
+  const Tuning *t = &g_tunings[s_tuning];
+  if (persist_read_data(PERSIST_PLACE, midi, sizeof(midi)) == t->num_strings) retune_resume(&s_retune, t, midi);
+  else retune_init(&s_retune, t);
 }
 
 // --- drawing ----------------------------------------------------------------
@@ -357,6 +445,8 @@ static void load_tuning(void) {
 // The top line of every screen: the tuning, or for a moment the answer to Up.
 static const char *top_text(const Tuning *t) {
   if (s_notice) return s_buzz ? "buzz on" : "buzz off";
+  if (s_state == ST_READING && retune_checked(&s_retune)) return "All in tune";
+  if (s_retune.active && retune_arrived(&s_retune)) return "Check all five";
   return s_state == ST_READING && s_dimmed ? PBL_IF_COLOR_ELSE(t->name, "last reading") : t->name;
 }
 
@@ -376,19 +466,64 @@ static const char *string_ordinal(const Tuning *t, int idx) {
   return ordinals[number - 1];
 }
 
+// "in tune", or how far off: `number` cents and `words`, always flat or sharp of the
+// target, also on the way to a new tuning. Returns true if in tune.
+static bool describe_offset(char *number, size_t len, const char **words) {
+  const int mag = s_cents < 0 ? -s_cents : s_cents;
+  // On the neck a string turns green when the watch buzzes "in tune": agree with that.
+  if (mag <= PBL_IF_ROUND_ELSE(HINT_IN_TUNE_CENTS, IN_TUNE_CENTS)) {
+    *words = "in tune";
+    return true;
+  }
+  snprintf(number, len, "%d", mag);
+  *words = s_cents < 0 ? "cents flat" : "cents sharp";
+  return false;
+}
+
+// "4th down 2, 2nd up 1": the way from where the strings are, in semitones.
+static void describe_change(const uint8_t *from, const Tuning *to, char *buf, size_t len) {
+  size_t n = 0;
+  buf[0] = '\0';
+  for (int i = 0; i < to->num_strings && n < len; i++) {
+    const int steps = to->midi[i] - from[i];
+    if (steps == 0) continue;
+    n += snprintf(buf + n, len - n, "%s%s %s %d", n ? ", " : "", string_ordinal(to, i), steps > 0 ? "up" : "down",
+                  abs(steps));
+  }
+}
+
+#ifdef PBL_ROUND
+// The tuner on a round screen: always the neck, retuning or not.
+static void draw_neck(GContext *ctx, const Tuning *t) {
+  char number[12], hz[24];
+  NeckView v = { .title = top_text(t), .tuning = t, .place = s_retune.place, .tuned = s_retune.tuned,
+                 .active = -1, .listening = s_state != ST_PAUSED, .say = "Pluck a\nstring", .say_color = GColorWhite,
+                 .foot = !s_buzz ? "buzz off" : quiet_time_is_active() ? "listening" : "use Quiet Time" };
+  if (s_state == ST_PAUSED) {
+    v.say = "Paused";
+    v.foot = "Press Select";
+  } else if (s_state == ST_READING) {
+    v.active = s_string;
+    const bool in_tune = describe_offset(number, sizeof(number), &v.say);
+    if (!in_tune) v.number = number;
+    v.say_color = s_dimmed ? COLOR_DIM : in_tune ? COLOR_ON : COLOR_OFF;
+    snprintf(hz, sizeof(hz), "%d.%d Hz", s_hz10 / 10, s_hz10 % 10);
+    if (s_buzz) v.foot = hz;  // that it is off must not go unnoticed
+  }
+  neck_draw(ctx, &v);
+}
+#endif
+
 static void draw_reading(GContext *ctx, GRect b, const Tuning *t) {
-  char note[8], label[16], cents[24], hz[24];
+  char note[8], label[16], cents[28], hz[24];
   tuning_note_name(t->midi[s_string], note);
   // Banjo players write the short 5th string in lower case: gDGBD.
   if (t->spelling[s_string] >= 'a' && note[0] >= 'A' && note[0] <= 'G') note[0] += 'a' - 'A';
   snprintf(label, sizeof(label), "%s string", string_ordinal(t, s_string));
-  const int mag = s_cents < 0 ? -s_cents : s_cents;
-  const bool in_tune = mag <= IN_TUNE_CENTS;
-  if (in_tune) {
-    snprintf(cents, sizeof(cents), "in tune");
-  } else {
-    snprintf(cents, sizeof(cents), "%d cents %s", mag, s_cents < 0 ? "flat" : "sharp");
-  }
+  char number[12] = "";
+  const char *words;
+  const bool in_tune = describe_offset(number, sizeof(number), &words);
+  snprintf(cents, sizeof(cents), "%s%s%s", number, in_tune ? "" : " ", words);
   snprintf(hz, sizeof(hz), "%d.%d Hz", s_hz10 / 10, s_hz10 % 10);
 
   // A held reading loses its colour; without colour, the top line says so.
@@ -423,7 +558,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   // The microphone indicator obstructs part of the screen while listening.
   const GRect b = layer_get_unobstructed_bounds(layer);
   const Tuning *t = &g_tunings[s_tuning];
-  char spelled[2 * TUNING_MAX_STRINGS + 24];
+  char spelled[72];
   int n = 0;
   for (int i = 0; i < t->num_strings; i++) {
     if (i) spelled[n++] = ' ';
@@ -435,6 +570,14 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   if (s_buzz && !quiet_time_is_active()) {
     snprintf(spelled + n, sizeof(spelled) - n, "\nTip: use Quiet Time");
   }
+
+#ifdef PBL_ROUND
+  if (s_state == ST_READING || s_state == ST_LISTENING || s_state == ST_PAUSED) {
+    draw_neck(ctx, t);
+    return;
+  }
+#endif
+  if (!retune_arrived(&s_retune)) describe_change(s_retune.place, t, spelled, sizeof(spelled));
 
   switch (s_state) {
     case ST_READING:
@@ -462,58 +605,57 @@ static void canvas_update(Layer *layer, GContext *ctx) {
 // --- cards --------------------------------------------------------------------
 // One card for each tuning, over the tuner. Up and Down or a swipe turn them, Select
 // takes the one shown, Back leaves all as it was. A strum of all open strings turns to
-// the tuning it is in, and takes it unless a button or a swipe comes first.
-
-// "2nd string up", or "4th down, 2nd up": the way from one tuning to another.
-static void describe_change(const Tuning *from, const Tuning *to, char *buf, size_t len) {
-  int changes = 0;
-  for (int i = 0; i < to->num_strings; i++) changes += to->midi[i] != from->midi[i];
-  size_t n = 0;
-  buf[0] = '\0';
-  for (int i = 0; i < to->num_strings && n < len; i++) {
-    if (to->midi[i] == from->midi[i]) continue;
-    n += snprintf(buf + n, len - n, "%s%s%s %s", n ? ", " : "", string_ordinal(to, i),
-                  changes == 1 ? " string" : "", to->midi[i] > from->midi[i] ? "up" : "down");
-  }
-}
+// the tuning it is in, and takes it unless Back comes first. Turning the cards after a
+// strum shows the way from the tuning heard to the others.
 
 static void cards_update(Layer *layer, GContext *ctx) {
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, layer_get_bounds(layer), 0, GCornerNone);
-  const GRect b = layer_get_unobstructed_bounds(layer);  // less the microphone indicator
   const Tuning *t = &g_tunings[s_card];
   // Whatever the tuning in use, a banjo just heard in this one needs no retuning.
-  const Tuning *now = s_card_state == CARD_HEARD ? t : &g_tunings[s_tuning];
+  const uint8_t *place = s_card_state == CARD_HEARD ? t->midi : places();
+  const bool there = memcmp(place, t->midi, t->num_strings) == 0;
+  const bool in_use = s_card == s_tuning && there;
+  const char *foot = s_card == s_tuning ? "Select to keep" : "Select to use";
+  if (s_strum && s_state == ST_LISTENING) foot = PBL_IF_ROUND_ELSE("Select, strum", "Select, or strum");
+  if (s_card_state == CARD_HEARD) foot = "Back to undo";
+  const bool good = s_card_state == CARD_HEARD || (s_card_state == CARD_CHOOSING && there);
+  char change[64];
+
+#ifdef PBL_ROUND
+  const int from = tuning_find(place, t->num_strings);
+  if (from >= 0) snprintf(change, sizeof(change), "semitones\nfrom %s", g_tunings[from].name);
+  else snprintf(change, sizeof(change), "semitones\nto go");
+  const NeckView v = {
+    .title = t->name, .tuning = t, .place = place, .active = -1,
+    .listening = s_state == ST_LISTENING,
+    .say = s_card_state == CARD_HEARD ? "heard in\nyour strum" : s_card_state == CARD_UNSURE ? "not sure,\nstrum again"
+         : in_use ? "in use" : there ? "as it is\nnow" : change,
+    .say_color = good ? COLOR_ON : COLOR_OFF, .foot = foot, .dot = s_card, .num_dots = g_num_tunings };
+  neck_draw(ctx, &v);
+#else
+  const GRect b = layer_get_unobstructed_bounds(layer);  // less the microphone indicator
   const bool big = b.size.w >= 200;
   const int name_h = big ? 44 : 34, notes_h = big ? 40 : 32, change_h = big ? 40 : 28, foot_h = big ? 38 : 28;
   int y = b.origin.y + (b.size.h - name_h - notes_h - change_h - foot_h - 8) / 2;
 
   text_line(ctx, t->name, FONT_KEY_GOTHIC_28_BOLD, GColorWhite, b, 0, &y, name_h);
 
-  const int inset = PBL_IF_ROUND_ELSE(30, big ? 10 : 7);
+  const int inset = big ? 10 : 7;
   const int step = (b.size.w - 2 * inset) / t->num_strings;
   for (int i = 0; i < t->num_strings; i++) {
-    const char note[2] = { t->spelling[i], '\0' };
-    graphics_context_set_text_color(ctx, t->midi[i] == now->midi[i] ? GColorWhite : COLOR_OFF);
+    char note[4];
+    tuning_letter(t, i, t->midi[i], note);
+    graphics_context_set_text_color(ctx, t->midi[i] == place[i] ? GColorWhite : COLOR_OFF);
     graphics_draw_text(ctx, note, fonts_get_system_font(big ? FONT_KEY_BITHAM_30_BLACK : FONT_KEY_GOTHIC_28_BOLD),
                        GRect(b.origin.x + inset + i * step, y, step, notes_h),
                        GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
   }
   y += notes_h;
 
-  char change[48];
-  describe_change(now, t, change, sizeof(change));
-  const bool in_use = s_card == s_tuning;
-  const char *say = in_use ? "in use" : change;
-  const char *foot = in_use ? "Select to keep" : "Select to use";
-  if (s_strum && s_state == ST_LISTENING) foot = "Select, or strum";
-  if (s_card_state == CARD_HEARD) {
-    say = "heard in your strum";
-    foot = "Back to undo";
-  } else if (s_card_state == CARD_UNSURE) {
-    say = "not sure, strum again";
-  }
-  const bool good = s_card_state == CARD_HEARD || (s_card_state == CARD_CHOOSING && in_use);
+  describe_change(place, t, change, sizeof(change));
+  const char *say = s_card_state == CARD_HEARD ? "heard in your strum" : s_card_state == CARD_UNSURE ? "not sure, strum again"
+                  : in_use ? "in use" : there ? "as it is now" : change;
   text_line(ctx, say, big ? FONT_KEY_GOTHIC_24 : FONT_KEY_GOTHIC_18, good ? COLOR_ON : COLOR_OFF, b, 0, &y,
             change_h);
   text_line(ctx, foot, FONT_KEY_GOTHIC_18, COLOR_DIM, b, 0, &y, foot_h);
@@ -529,6 +671,7 @@ static void cards_update(Layer *layer, GContext *ctx) {
       graphics_draw_circle(ctx, c, big ? 4 : 3);
     }
   }
+#endif
 }
 
 static void set_card_state(CardState st) {
@@ -538,19 +681,39 @@ static void set_card_state(CardState st) {
   if (s_cards) layer_mark_dirty(s_cards);
 }
 
+static void open_cards(void);
+
 static void turn_card(int by) {
+  // After a strum, go on from there: it told which tuning the banjo is in.
+  if (s_card_state == CARD_HEARD) set_tuning(s_card, true);
   s_card = (s_card + by + g_num_tunings) % g_num_tunings;
   set_card_state(CARD_CHOOSING);
 }
 
 static void take_card(void) {
-  set_tuning(s_card);
+  set_tuning(s_card, s_card_state == CARD_HEARD);
   window_stack_remove(s_cards_window, true);
+}
+
+// The cards have just closed by themselves. A press meant for them must not land on the
+// tuner, where Up is the buzz switch: it opens them again, turned by one.
+static AppTimer *s_late;
+
+static void late_over(void *context) { s_late = NULL; }
+
+static bool late_turn(int by) {
+  if (!s_late) return false;
+  app_timer_cancel(s_late);
+  s_late = NULL;
+  open_cards();
+  turn_card(by);
+  return true;
 }
 
 static void heard_over(void *context) {
   s_heard = NULL;
   take_card();
+  s_late = app_timer_register(LATE_MS, late_over, NULL);
 }
 
 // The banjo is in this tuning, going by a strum: make it the one to tune to.
@@ -590,6 +753,7 @@ static void log_strum(const StrumListener *s, int tuning) {
 static void hear_strum(const int16_t *samples, size_t sample_count) {
   s_idle++;
   if (s_idle >= IDLE_FRAMES) {
+    if (s_card_state == CARD_UNSURE) set_card_state(CARD_CHOOSING);  // no use to strum again now
     stop_listening(ST_PAUSED);
     return;
   }
@@ -701,8 +865,10 @@ static void notice_over(void *context) {
 }
 
 static void up_click(ClickRecognizerRef recognizer, void *context) {
+  if (late_turn(-1)) return;
   s_buzz = !s_buzz;
   persist_write_bool(PERSIST_BUZZ, s_buzz);
+  APP_LOG(APP_LOG_LEVEL_INFO, "buzz switched %s", s_buzz ? "on" : "off");
   if (!s_buzz) stop_buzz();
   if (!s_notice || !app_timer_reschedule(s_notice, NOTICE_MS)) {
     s_notice = app_timer_register(NOTICE_MS, notice_over, NULL);
@@ -711,7 +877,7 @@ static void up_click(ClickRecognizerRef recognizer, void *context) {
 }
 
 static void down_click(ClickRecognizerRef recognizer, void *context) {
-  open_cards();
+  if (!late_turn(1)) open_cards();
 }
 
 static void click_config(void *context) {
@@ -748,6 +914,7 @@ static void window_unload(Window *window) {
 
 static void init(void) {
   if (persist_exists(PERSIST_BUZZ)) s_buzz = persist_read_bool(PERSIST_BUZZ);
+  APP_LOG(APP_LOG_LEVEL_INFO, "start: buzz %s, Quiet Time %s", s_buzz ? "on" : "off", quiet_time_is_active() ? "on" : "off");
   load_tuning();
   s_window = window_create();
   window_set_background_color(s_window, GColorBlack);
@@ -766,6 +933,7 @@ static void init(void) {
 static void deinit(void) {
   stop_buzz();
   mic_capture_stop();
+  light(false);
   app_focus_service_unsubscribe();
   window_destroy(s_cards_window);
   window_destroy(s_window);

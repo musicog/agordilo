@@ -5,6 +5,7 @@
 #include "check.h"
 #include "hint.h"
 #include "pitch.h"
+#include "retune.h"
 #include "steady.h"
 #include "synth.h"
 #include "tuning.h"
@@ -44,7 +45,7 @@ static int sit_out(HintState *h) {
 }
 
 static Hint say(HintState *h, int string, double cents) {
-  const Hint k = hint_next(h, &g_tunings[0], string, (float)cents);
+  const Hint k = hint_next(h, string, (float)cents, true);
   if (k != HINT_NONE) sit_out(h);
   return k;
 }
@@ -54,8 +55,8 @@ static void test_rules(void) {
   hint_init(&h);
   CHECK(say(&h, 2, -20) == HINT_HIGHER && say(&h, 2, -20) == HINT_HIGHER, "flat, repeated");
   CHECK(say(&h, 2, 20) == HINT_LOWER, "sharp");
-  CHECK(say(&h, 2, -HINT_MAX_CENTS - 1) == HINT_NONE && say(&h, 2, HINT_MAX_CENTS + 1) == HINT_NONE, "too far off");
-  CHECK(say(&h, 2, -HINT_MAX_CENTS + 1) == HINT_FAR_HIGHER, "just near enough");
+  CHECK(say(&h, 2, -400) == HINT_FAR_HIGHER && say(&h, 2, 400) == HINT_FAR_LOWER, "however far, if the string is sure");
+  CHECK(hint_next(&h, 2, -100, false) == HINT_NONE && h.rest == 0, "it may be another string");
   CHECK(say(&h, 2, -HINT_FAR_CENTS - 1) == HINT_FAR_HIGHER && say(&h, 2, -HINT_FAR_CENTS + 1) == HINT_HIGHER, "far and near, flat");
   CHECK(say(&h, 2, HINT_FAR_CENTS + 1) == HINT_FAR_LOWER && say(&h, 2, HINT_FAR_CENTS - 1) == HINT_LOWER, "far and near, sharp");
   CHECK(say(&h, 2, -HINT_IN_TUNE_CENTS - 0.1) == HINT_HIGHER, "just outside the zone");
@@ -66,7 +67,7 @@ static void test_rules(void) {
   CHECK(say(&h, 2, 0) == HINT_IN_TUNE, "back in tune");
   CHECK(say(&h, 3, 0) == HINT_IN_TUNE, "another string");
   hint_pluck(&h);
-  CHECK(hint_next(&h, &g_tunings[0], 3, 0) == HINT_NONE, "too soon after the pluck");
+  CHECK(hint_next(&h, 3, 0, true) == HINT_NONE, "too soon after the pluck");
   sit_out(&h);
   CHECK(say(&h, 3, 0) == HINT_IN_TUNE, "again after a new pluck");
   CHECK(say(&h, 3, 0) == HINT_NONE, "said once more");
@@ -74,14 +75,31 @@ static void test_rules(void) {
   CHECK(say(&h, 3, 0) == HINT_IN_TUNE, "again after a change of tuning");
 }
 
-// Without its last pulse, a far pattern must be the near one of the same direction.
+static int meaning(Hint k) { return k == HINT_FAR_HIGHER ? HINT_HIGHER : k == HINT_FAR_LOWER ? HINT_LOWER : (int)k; }
+
+// The pulses of a pattern as felt, S short and L long, without number `lost` (-1: all felt).
+static void felt(Hint k, int lost, char *out) {
+  for (int i = 0; i < g_hint_patterns[k].num_segments; i += 2) {
+    if (i / 2 != lost) *out++ = g_hint_patterns[k].segments[i] >= 200 ? 'L' : 'S';
+  }
+  *out = 0;
+}
+
+// A pulse that is not felt must not turn a pattern into one with another meaning, not
+// even if the other one loses a pulse as well.
 static void test_missed_pulse(void) {
-  static const Hint pairs[2][2] = { { HINT_FAR_HIGHER, HINT_HIGHER }, { HINT_FAR_LOWER, HINT_LOWER } };
-  for (int i = 0; i < 2; i++) {
-    const HintPattern *far = &g_hint_patterns[pairs[i][0]], *near = &g_hint_patterns[pairs[i][1]];
-    CHECK(far->num_segments == near->num_segments + 2 &&
-          memcmp(far->segments, near->segments, near->num_segments * sizeof(near->segments[0])) == 0,
-          "far pattern %d is not the near one and a pulse", i);
+  for (int a = HINT_HIGHER; a < HINT_KINDS; a++) {
+    for (int b = HINT_HIGHER; b < HINT_KINDS; b++) {
+      if (meaning(a) == meaning(b)) continue;
+      for (int i = -1; i <= g_hint_patterns[a].num_segments / 2; i++) {
+        for (int j = -1; j <= g_hint_patterns[b].num_segments / 2; j++) {
+          char fa[16], fb[16];
+          felt(a, i, fa);
+          felt(b, j, fb);
+          CHECK(strcmp(fa, fb) != 0, "patterns %d and %d both feel like %s", a, b, fa);
+        }
+      }
+    }
   }
 }
 
@@ -93,15 +111,15 @@ static void test_timing(void) {
     CHECK((p->num_segments & 1) && p->num_segments <= HINT_MAX_SEGMENTS, "pattern %d ends on a pulse", k);
     HintState h;
     hint_init(&h);
-    CHECK(hint_next(&h, &g_tunings[0], 0, cents[k]) == (Hint)k, "pattern %d", k);
-    CHECK(hint_next(&h, &g_tunings[0], 0, -20.0f) == HINT_NONE, "one at a time");
+    CHECK(hint_next(&h, 0, cents[k], true) == (Hint)k, "pattern %d", k);
+    CHECK(hint_next(&h, 0, -20.0f, true) == HINT_NONE, "one at a time");
     const int ms = HINT_FRAME_MS * sit_out(&h);
     CHECK(ms >= pattern_ms(k) + HINT_TAIL_MS && ms < pattern_ms(k) + HINT_TAIL_MS + HINT_FRAME_MS,
           "pattern %d of %d ms: %d ms ignored", k, pattern_ms(k), ms);
   }
   HintState h;
   hint_init(&h);
-  hint_next(&h, &g_tunings[0], 0, 0.0f);
+  hint_next(&h, 0, 0.0f, true);
   hint_cancel(&h);
   int ignored = 0;
   while (hint_listen(&h) == HINT_IGNORE) ignored++;
@@ -149,6 +167,8 @@ static Loop loop(const Tuning *t, const Pluck *p, double true_hz, bool protect, 
   steady_init(&s);
   HintState h;
   hint_init(&h);
+  Retune way;
+  retune_init(&way, t);
   Loop r;
   memset(&r, 0, sizeof(r));
   double buzz_end = -1.0;
@@ -173,8 +193,9 @@ static Loop loop(const Tuning *t, const Pluck *p, double true_hz, bool protect, 
     r.worst_cents = fmax(r.worst_cents, fabs(1200.0 * log2(hz / true_hz)));
     if (buzz_end > 0.0) r.worst_wait_s = fmax(r.worst_wait_s, now - buzz_end);
     buzz_end = -1.0;
-    const int string = tuning_nearest_string(t, hz, TUNING_DEFAULT_A4_HZ, &cents);
-    const Hint k = hint_next(&h, t, string, cents);
+    bool sure;
+    const int string = retune_string(&way, hz, TUNING_DEFAULT_A4_HZ, &cents, &sure);
+    const Hint k = hint_next(&h, string, cents, sure);
     if (k == HINT_NONE) continue;
     buzz_add(sig, N_SAMPLES, i + FRAME, k);
     buzz_end = now + pattern_ms(k) / 1000.0;
@@ -278,15 +299,17 @@ static void test_pluck_during_buzz(void) {
   }
 }
 
-// The hints must lead every string from one tuning to its place in another, though
-// they only see the nearest string: from up to 25 cents off the old place, until
-// "in tune" at the new one, never the other way and never silent. If this fails for
-// a new tuning, the nearest string is not enough to tell which one is meant.
+// The hints lead every string from one of the app's tunings to its place in another even
+// if the app does not know where it comes from: from up to 25 cents off the old place,
+// until "in tune" at the new one, never the other way and never silent. More tunings may
+// break this. What counts then is test_retune.c, where the app does know.
 static void test_change_of_tuning(void) {
   int moves = 0, fewest = MAX_HINTS;
   for (int a = 0; a < g_num_tunings; a++) {
     for (int b = 0; b < g_num_tunings; b++) {
       const Tuning *t = &g_tunings[b];
+      Retune way;
+      retune_init(&way, t);
       for (int s = 0; s < t->num_strings; s++) {
         const int from = 100 * (g_tunings[a].midi[s] - t->midi[s]);
         if (from == 0) continue;
@@ -297,10 +320,11 @@ static void test_change_of_tuning(void) {
         hint_init(&h);
         for (int off = sign * from + 25; off >= 0; off--) {
           float cents;
-          const int near = tuning_nearest_string(t, (float)shift(target, sign * off), TUNING_DEFAULT_A4_HZ, &cents);
+          bool sure;
+          const int near = retune_string(&way, (float)shift(target, sign * off), TUNING_DEFAULT_A4_HZ, &cents, &sure);
           CHECK(near == s, "%s to %s, string %d, %d cents to go: taken for %d", g_tunings[a].name, t->name, s, off, near);
           hint_forget(&h);
-          const Hint k = hint_next(&h, t, near, cents);
+          const Hint k = hint_next(&h, near, cents, sure);
           sit_out(&h);
           if (off == HINT_IN_TUNE_CENTS || off == HINT_FAR_CENTS) continue;  // either will do on the edge
           CHECK(k == expected(sign * off), "%s to %s, string %d, %d cents to go: hint %d",
@@ -324,30 +348,10 @@ static void test_change_of_tuning(void) {
   if (g_verbose) printf("  changes of tuning: %d strings to move, at least %d hints in 3 s\n", moves, fewest);
 }
 
-// Beyond the usual limit, only the strings that another tuning moves get a hint, and
-// only on that side. A new tuning in the table widens the limits: before changing the
-// numbers here, check which far-off strings would then be taken for their neighbours.
-static void test_limits(void) {
-  static const int flat[3][5] = { { 80, 230, 80, 80, 80 }, { 80, 230, 80, 130, 80 }, { 80, 80, 80, 130, 80 } };
-  static const int sharp[3][5] = { { 80, 80, 80, 130, 80 }, { 80, 80, 80, 80, 80 }, { 80, 230, 80, 80, 80 } };
-  for (int i = 0; i < 3; i++) {
-    const Tuning *t = &g_tunings[i];
-    for (int s = 0; s < 5; s++) {
-      CHECK(hint_limit(t, s, false) == flat[i][s] && hint_limit(t, s, true) == sharp[i][s],
-            "%s, string %d: -%d to +%d", t->name, s, hint_limit(t, s, false), hint_limit(t, s, true));
-      HintState h;
-      hint_init(&h);
-      CHECK(hint_next(&h, t, s, (float)-flat[i][s] - 1) == HINT_NONE, "%s, string %d too flat", t->name, s);
-      CHECK(hint_next(&h, t, s, (float)sharp[i][s] + 1) == HINT_NONE, "%s, string %d too sharp", t->name, s);
-    }
-  }
-}
-
 void test_hint(void) {
   test_rules();
   test_missed_pulse();
   test_timing();
-  test_limits();
   for (int i = 0; i < g_num_tunings; i++) test_plucks_with_buzzes(&g_tunings[i]);
   test_unprotected();
   test_change_of_tuning();

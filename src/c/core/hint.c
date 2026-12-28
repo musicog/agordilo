@@ -2,15 +2,15 @@
 
 #define FRAMES(ms) (((ms) + HINT_FRAME_MS - 1) / HINT_FRAME_MS)
 
-// The far patterns and "in tune" were chosen on the wrist, in a blind quiz with the
-// watch hand turning a peg. Pulses under 80 ms could not be felt that way.
+// Chosen on the wrist, in a blind quiz with the watch hand turning a peg. Pulses under
+// 80 ms could not be felt that way. A single long and short was shorter, but its short
+// pulse got lost, and then it felt like "in tune".
 const HintPattern g_hint_patterns[HINT_KINDS] = {
-  [HINT_HIGHER] = { 3, { 80, 120, 80 } },
-  [HINT_LOWER] = { 1, { 320 } },
-  [HINT_FAR_HIGHER] = { 5, { 80, 120, 80, 120, 80 } },
-  [HINT_FAR_LOWER] = { 3, { 320, 120, 320 } },
-  [HINT_IN_TUNE] = { 21, { 80, 60, 80, 60, 80, 60, 80, 60, 80, 60, 80,
-                           60, 80, 60, 80, 60, 80, 60, 80, 60, 80 } },
+  [HINT_HIGHER] = { 7, { 80, 80, 80, 80, 80, 80, 80 } },
+  [HINT_LOWER] = { 7, { 320, 80, 80, 80, 320, 80, 80 } },
+  [HINT_FAR_HIGHER] = { 7, { 80, 240, 80, 240, 80, 240, 80 } },
+  [HINT_FAR_LOWER] = { 7, { 320, 240, 80, 240, 320, 240, 80 } },
+  [HINT_IN_TUNE] = { 1, { 1000 } },
 };
 
 void hint_init(HintState *h) {
@@ -54,13 +54,7 @@ void hint_forget(HintState *h) {
   h->string = -1;
 }
 
-int hint_limit(const Tuning *t, int string, bool sharp) {
-  const int semitones = tuning_farthest(t, string, sharp);
-  const int move = semitones > 0 ? 100 * semitones + HINT_MOVE_CENTS : 0;
-  return move > HINT_MAX_CENTS ? move : HINT_MAX_CENTS;
-}
-
-static Hint decide(HintState *h, const Tuning *t, int string, float cents) {
+static Hint decide(HintState *h, int string, float cents, bool sure) {
   if (string != h->string) {
     h->told = false;
     h->string = string;
@@ -69,14 +63,14 @@ static Hint decide(HintState *h, const Tuning *t, int string, float cents) {
   if (h->told && off <= HINT_LEAVE_CENTS) return HINT_NONE;
   h->told = off <= HINT_IN_TUNE_CENTS;
   if (h->told) return HINT_IN_TUNE;
-  if (off > (float)hint_limit(t, string, cents > 0.0f)) return HINT_NONE;
+  if (!sure) return HINT_NONE;
   if (off > HINT_FAR_CENTS) return cents < 0.0f ? HINT_FAR_HIGHER : HINT_FAR_LOWER;
   return cents < 0.0f ? HINT_HIGHER : HINT_LOWER;
 }
 
-Hint hint_next(HintState *h, const Tuning *t, int string, float cents) {
+Hint hint_next(HintState *h, int string, float cents, bool sure) {
   if (h->rest > 0) return HINT_NONE;
-  const Hint hint = decide(h, t, string, cents);
+  const Hint hint = decide(h, string, cents, sure);
   if (hint == HINT_NONE) return hint;
   const HintPattern *p = &g_hint_patterns[hint];
   int ms = 0;

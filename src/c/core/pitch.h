@@ -31,6 +31,7 @@
 #define PITCH_FLOOR_HZ 71.0f                // lowest min_hz: PITCH_TAU_MAX less a 6% search margin
 #define PITCH_SPAN (PITCH_WINDOW + PITCH_TAU_MAX + 2)
 #define PITCH_SMOOTH 5                      // readings in the median (100 ms)
+#define PITCH_BEFORE_HOPS 5                 // a pluck is louder than all of these (100 ms)
 #define PITCH_SETTLE_HOPS 2                 // hops after a gap whose analysis would span it
 
 typedef struct {
@@ -41,7 +42,7 @@ typedef struct {
   float min_confidence;  // readings below this are not valid
   float min_snr;         // hop power over the tracked background needed for a reading
   float gate_rms;        // hop RMS (full scale = 1) below which nothing is analysed
-  float onset_ratio;     // hop energy jump (power ratio) that counts as a pluck
+  float onset_ratio;     // hop energy over the loudest of the last 100 ms (power ratio) that counts as a pluck
   int holdoff_hops;      // hops to ignore after a pluck (attack transient)
 } PitchConfig;
 
@@ -64,7 +65,8 @@ typedef struct {
   int fill;
   float diff[PITCH_TAU_MAX + 2];  // difference function at 8 kHz, input units squared
   float norm[PITCH_TAU_MAX + 2];  // periodicity, 1 - CMND (higher is better)
-  float prev_energy;
+  float before[PITCH_BEFORE_HOPS];  // energy of the latest hops, in a ring
+  int before_at;
   float noise_floor;
   int holdoff;
   int settling;  // hops left to skip after pitch_resume

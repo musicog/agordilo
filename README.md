@@ -11,32 +11,42 @@ mode and an adjustable A4 reference are planned.
 ## Tunings
 
 Open G (gDGBD), sawmill (gDGCD) and double C (gCGCD). **Down** opens them, one
-card for each, showing which strings to retune from the tuning in use. **Up**
-and **Down**, or a swipe on the watches with a touchscreen, turn the cards;
+card for each, showing how many semitones each string has to go up or down from
+the tuning in use. **Up** and **Down**, or a swipe on the watches with a touchscreen, turn the cards;
 **Select** takes the one shown and **Back** changes nothing. The watch remembers
 the choice.
 
 While the cards are open you can also strum all open strings once and let them
 ring. The watch turns to the tuning it hears and starts tuning to it two seconds
-later; **Back** undoes that. If it is not sure, it says so and changes nothing. It
+later; **Back** undoes that. Turn the cards after the strum to see the way from there
+to another tuning. **Up** and **Down** still turn them just after they have closed. If it is not sure, it says so and changes nothing. It
 only knows the tunings on the cards, and the strings should be within about 30
-cents of one of them.
+cents of one of them. You can also say which tuning the banjo is in by choosing it
+with **Select** and pressing **Down** again.
+
+Choosing a new tuning starts a retune. On the Round 2, the tuner is a drawing of the
+banjo's neck: strings still to move are orange, strings in tune green, and the one
+being heard has a coloured tag. Pluck them in any order. When all have arrived,
+"Check all five" asks for one round of all strings, because turning one peg shifts
+the others a little. If the app is closed half way, it goes on from there next time.
+The other watches show the same steps as text.
+
+The screen stays lit while the watch hears strings, and for ten seconds after.
 
 ## Tuning by feel
 
 | Vibration | Meaning |
 |---|---|
-| two short | tune higher |
-| one long | tune lower |
-| three short | tune higher, more than 50 cents |
-| two long | tune lower, more than 50 cents |
-| a fast run of eleven | in tune (within 5 cents) |
+| four short | tune higher |
+| long, short, long, short | tune lower |
+| one steady second | in tune (within 5 cents) |
+
+As with a parking sensor, the pulses come closer together once the string is within
+50 cents.
 
 The direction is repeated while the string rings; "in tune" comes once per
-pluck. More than 80 cents off, the watch stays still, because it cannot be sure
-which string is meant: look at the screen. Only a string that is tuned
-differently in another tuning gets a direction from farther away, so that you
-can also change tunings by feel. **Up** turns the vibrations off and
+pluck. Far off, about halfway between two strings, the watch stays still, because it
+cannot be sure which one is meant: look at the screen. **Up** turns the vibrations off and
 on, and the watch remembers the setting. Notifications vibrate too; the watch's
 Quiet Time holds them back but lets the tuner's own vibrations through, so the
 start screen suggests it while it is off.
@@ -68,9 +78,10 @@ recogniser, a peak-matching method worked out on recordings from the watch.
 - `src/c/core/`: portable C99, no Pebble headers: the pitch detector
   (`pitch.c`), the check that only lets steady pitches through (`steady.c`),
   the strum recogniser (`strum.c`), the low-pass filter it shares with the pitch
-  detector (`halfband.h`), the rules for the vibrations (`hint.c`), and the tuning
+  detector (`halfband.h`), the way from one tuning to another and which string is
+  meant on it (`retune.c`), the rules for the vibrations (`hint.c`), and the tuning
   tables and cents arithmetic (`tuning.c`).
-- `src/c/main.c`: the watch app.
+- `src/c/main.c`: the watch app; `src/c/neck.c`: the drawing of the neck.
 - `test/`: host tests for the core, on synthetic plucked strings.
 
 ## Building
@@ -92,5 +103,5 @@ app and run `pebble install --phone <phone IP>`.
 | Platform | Watch | Status |
 |---|---|---|
 | `gabbro` | Pebble Round 2 | primary; checked in the emulator |
-| `emery` | Pebble Time 2 | builds; not yet checked |
-| `flint` | Pebble 2 Duo | builds; not yet checked |
+| `emery` | Pebble Time 2 | checked in the emulator only |
+| `flint` | Pebble 2 Duo | checked in the emulator only; readings cut off the top line |

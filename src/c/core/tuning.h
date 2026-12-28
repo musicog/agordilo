@@ -32,9 +32,12 @@ float tuning_cents(float hz, float ref_hz);
 // and the offset from it in cents (positive = sharp). -1 if hz <= 0.
 int tuning_nearest_string(const Tuning *t, float hz, float a4_hz, float *cents_out);
 
-// How many semitones above (or below) its target in this tuning the string is
-// tuned in any other one: the farthest it can be when the player changes tuning.
-int tuning_farthest(const Tuning *t, int string, bool above);
+// Index in g_tunings of the tuning with these notes, -1 if there is none.
+int tuning_find(const uint8_t *midi, int num_strings);
+
+// Writes the note as players write it for this string, e.g. "D", or "f#" for the
+// short 5th string, into buf (at least 3 bytes).
+void tuning_letter(const Tuning *t, int string, int midi, char *buf);
 
 // Writes e.g. "G4" or "C#3" into buf (at least 5 bytes).
 void tuning_note_name(int midi, char *buf);

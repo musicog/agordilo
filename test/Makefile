@@ -10,7 +10,7 @@ BUILD := build
 
 CORE_SRC := $(wildcard $(CORE)/*.c)
 CORE_OBJ := $(patsubst $(CORE)/%.c,$(BUILD)/core_%.o,$(CORE_SRC))
-TEST_SRC := main.c synth.c test_tuning.c test_pitch.c test_steady.c test_hint.c test_strum.c
+TEST_SRC := main.c synth.c test_tuning.c test_pitch.c test_steady.c test_hint.c test_retune.c test_strum.c
 TEST_OBJ := $(patsubst %.c,$(BUILD)/%.o,$(TEST_SRC))
 
 .PHONY: test verbose clean

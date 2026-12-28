@@ -31,7 +31,7 @@ void pitch_default_config(PitchConfig *cfg) {
   cfg->min_confidence = 0.8f;
   cfg->min_snr = 16.0f;       // 12 dB above the tracked background
   cfg->gate_rms = 0.001f;     // -60 dBFS: saves work in silence; check against the real mic
-  cfg->onset_ratio = 2.0f;    // +3 dB from one 20 ms hop to the next
+  cfg->onset_ratio = 2.0f;    // +3 dB over the last 100 ms
   cfg->holdoff_hops = 3;      // 60 ms
 }
 
@@ -55,7 +55,7 @@ void pitch_resume(PitchDetector *d) {
   d->fill = BUF_START;
   d->num_recent = 0;
   d->holdoff = 0;
-  d->settling = PITCH_SETTLE_HOPS;  // prev_energy stays: the level before the gap
+  d->settling = PITCH_SETTLE_HOPS;  // `before` stays: the level before the gap
 }
 
 // Median of n <= PITCH_SMOOTH values (insertion sort on a copy).
@@ -193,8 +193,15 @@ static void analyse(PitchDetector *d) {
   }
 
   const bool gate = energy >= d->cfg.gate_rms * d->cfg.gate_rms;
-  r.onset = gate && energy > d->cfg.onset_ratio * d->prev_energy;
-  d->prev_energy = energy;
+  // Against several hops, not one: one hop can fall between two swings of rumble or of
+  // two strings beating, and the next would then look like a pluck.
+  float before = 0.0f;
+  for (int i = 0; i < PITCH_BEFORE_HOPS; i++) {
+    if (d->before[i] > before) before = d->before[i];
+  }
+  r.onset = gate && energy > d->cfg.onset_ratio * before;
+  d->before[d->before_at] = energy;
+  d->before_at = (d->before_at + 1) % PITCH_BEFORE_HOPS;
   // Background level: follows quiet hops down at once, creeps up ~2.5 dB/s.
   d->noise_floor = energy < d->noise_floor ? energy : d->noise_floor * FLOOR_RISE;
   const bool clear = energy >= d->cfg.min_snr * d->noise_floor;

@@ -360,6 +360,39 @@ static void test_inharmonicity(void) {
   if (g_verbose) printf("  inharmonic g4 (B=1e-4): worst %.2f cents\n", r.worst_cents);
 }
 
+// Rumble from the room or the hand is below every string. A hop of 20 ms holds less than
+// one swing of it, so its energy jumps from hop to hop: that is not a pluck. On the watch
+// it was taken for up to 25 plucks a second once a string had faded.
+static void test_rumble(void) {
+  static const double hz[] = { 8.0, 13.0, 21.0, 34.0 };
+  for (int k = 0; k < 4; k++) {
+    for (int with = 0; with <= 1; with++) {
+      const size_t n = 4 * SYNTH_RATE;
+      int16_t *sig = calloc(n, sizeof(int16_t));
+      if (with) {
+        Pluck p;
+        synth_default(&p, 146.83);
+        p.peak = 2500;
+        p.start_s = 0.5;
+        synth_pluck_add(&p, sig, n);
+      }
+      for (size_t i = 0; i < n; i++) sig[i] = (int16_t)(sig[i] + lrint(100.0 * sin(2.0 * M_PI * hz[k] * (double)i / SYNTH_RATE)));
+      PitchConfig cfg;
+      pitch_default_config(&cfg);
+      PitchDetector d;
+      pitch_init(&d, &cfg);
+      int plucks = 0;
+      for (size_t i = 0; i + 320 <= n; i += 320) {
+        PitchResult r;
+        pitch_process(&d, sig + i, 320, &r);
+        plucks += i >= SYNTH_RATE / 4 && r.onset;  // the start itself is a jump
+      }
+      CHECK(plucks >= with && plucks <= 2 * with, "%.0f Hz rumble%s: %d plucks", hz[k], with ? " and one pluck" : "", plucks);
+      free(sig);
+    }
+  }
+}
+
 void test_pitch(void) {
   test_decimator_response();
   test_filter_saturates();
@@ -372,4 +405,5 @@ void test_pitch(void) {
   test_sympathetic();
   test_repluck_and_level();
   test_chunking();
+  test_rumble();
 }
